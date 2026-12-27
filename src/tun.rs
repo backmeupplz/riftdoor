@@ -302,10 +302,8 @@ mod sys {
         }
         quietly(&[&format!("resolvectl revert {name}")]);
         let saved = crate::state::dir().join("resolv.conf");
-        if let Ok(old) = std::fs::read(&saved) {
-            if std::fs::write(RESOLV, old).is_ok() {
-                let _ = std::fs::remove_file(&saved);
-            }
+        if std::fs::read(&saved).is_ok_and(|old| std::fs::write(RESOLV, old).is_ok()) {
+            let _ = std::fs::remove_file(&saved);
         }
         if !on {
             return;

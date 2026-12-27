@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Riftdoor: a post-quantum private network for all your devices</title>
+<meta name="description" content="Riftdoor joins your computers and servers into one private network with a single 4 MB program. It's open source, post-quantum and free, on our cloud or on your own server.">
+<link rel="canonical" href="https://riftdoor.com/">
+<meta name="theme-color" content="#04070d">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/fonts/chakra-petch-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<script src="/rift.js" defer></script>
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Riftdoor">
+<meta property="og:url" content="https://riftdoor.com/">
+<meta property="og:title" content="Riftdoor: a door that opens into your own network">
+<meta property="og:description" content="One private network for all your devices, in a single 4 MB program. Open source, post-quantum and free, on our cloud or your own server.">
+<meta property="og:image" content="https://riftdoor.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A glowing door standing open in deep space, with a warm room and a small home server behind it">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Riftdoor: a door that opens into your own network">
+<meta name="twitter:description" content="One private network for all your devices, in a single 4 MB program. Open source, post-quantum and free.">
+<meta name="twitter:image" content="https://riftdoor.com/og.png">
+<meta name="twitter:image:alt" content="A glowing door standing open in deep space, with a warm room and a small home server behind it">
+</head>
+<body>
+<canvas id="space" aria-hidden="true"></canvas>
+<header>
+  <a class="name" href="/"><svg viewBox="0 0 24 32" aria-hidden="true"><path d="M3 30V5l18-3v28z"/></svg>Riftdoor</a>
+  <nav>
+    <a href="#server">Your own server</a>
+    <a href="https://github.com/backmeupplz/riftdoor">Source</a>
+    <a class="feedback" href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">Send feedback…</a>
+  </nav>
+</header>
+<main>
+<section class="hero">
+  <div>
+    <h1>A door that opens into your own network, from anywhere</h1>
+    <p class="lead">Riftdoor joins your computers and servers into one private network, however far apart they are. It's a single 4&nbsp;MB program, everything it sends is encrypted against quantum computers too, and it's free for any number of devices.</p>
+    <div class="command"><code id="install">curl -fsSL https://riftdoor.com/install | sh</code><button type="button" data-copy="install">Copy</button></div>
+    <p class="small">It runs on Linux and on Macs from the command line today. Apps for Windows, iPhone, iPad and Android are next.</p>
+  </div>
+  <button type="button" id="door" aria-pressed="true" aria-label="A door in space. Press to close or open it.">
+    <svg viewBox="0 0 440 560" aria-hidden="true">
+      <defs>
+        <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd98a"/><stop offset="1" stop-color="#ff8a4c"/></linearGradient>
+        <linearGradient id="spill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb566" stop-opacity=".55"/><stop offset="1" stop-color="#ffb566" stop-opacity="0"/></linearGradient>
+        <radialGradient id="lamp"><stop offset="0" stop-color="#fffbe6"/><stop offset="1" stop-color="#fff1b8" stop-opacity="0"/></radialGradient>
+        <filter id="glow" x="-60%" y="-40%" width="220%" height="180%"><feGaussianBlur stdDeviation="22"/></filter>
+        <clipPath id="frame"><path d="M110 40h220v420H110z"/></clipPath>
+      </defs>
+      <path class="halo" d="M104 34h232v432H104z" fill="#ff9a50" filter="url(#glow)"/>
+      <path class="light" d="M110 460h220l90 100H20z" fill="url(#spill)"/>
+      <g clip-path="url(#frame)">
+        <path d="M110 40h220v420H110z" fill="url(#wall)"/>
+        <path d="M110 392h220v68H110z" fill="#7a3324"/>
+        <path d="M110 392h220v5H110z" fill="#5c241b"/>
+        <g class="window"><path d="M140 96h84v96h-84z" fill="#143a52"/><circle cx="200" cy="122" r="9" fill="#ffe9b0"/><path d="M140 170l26-22 20 16 18-12 20 18v22h-84z" fill="#0d2737"/><path d="M182 96v96M140 144h84" stroke="#8c3d27" stroke-width="5"/><path d="M140 96h84v96h-84z" fill="none" stroke="#8c3d27" stroke-width="7"/></g>
+        <circle cx="286" cy="236" r="78" fill="url(#lamp)" class="lamplight"/>
+        <path d="M264 226l10-30h24l10 30z" fill="#c2402b"/><path d="M286 226v92" stroke="#5c241b" stroke-width="5"/>
+        <path d="M134 318h178v12H134z" fill="#5c241b"/><path d="M146 330v64M300 330v64" stroke="#5c241b" stroke-width="9"/>
+        <g><path d="M152 262h52v56h-52z" rx="4" fill="#23303a"/><path d="M159 270h38v10h-38zM159 285h38v10h-38zM159 300h38v10h-38z" fill="#36485a"/><circle class="led" cx="191" cy="275" r="2.6"/><circle class="led two" cx="191" cy="290" r="2.6"/><circle class="led three" cx="191" cy="305" r="2.6"/></g>
+        <g class="cat"><path d="M222 318c-3-20 6-31 20-31s23 11 20 31z" fill="#241a20"/><path d="M229 278l3-13 7 7h7l7-7 2 13c2 12-26 12-26 0z" fill="#241a20"/><circle cx="237" cy="280" r="1.8" fill="#7dffcf"/><circle cx="248" cy="280" r="1.8" fill="#7dffcf"/><path class="tail" d="M260 312c14 2 16-10 12-20" fill="none" stroke="#241a20" stroke-width="6" stroke-linecap="round"/></g>
+      </g>
+      <g class="leaf"><path d="M110 40h220v420H110z" fill="#1b2733"/><path d="M130 66h180v150H130zM130 240h180v196H130z" fill="none" stroke="#33475a" stroke-width="4"/><circle cx="308" cy="252" r="8" fill="#ffb566"/></g>
+      <path class="rim" d="M110 40h220v420H110z" fill="none" stroke="#ffd9a0" stroke-width="5"/>
+      <g class="ship"><path d="M20 486l14-34h58l14 34z" fill="#2a3a48"/><path d="M36 456h54l9 24H27z" fill="#7dffcf" opacity=".85"/><path d="M12 486h102v7H12z" fill="#445a6c"/></g>
+      <g class="packets" fill="#7dffcf"><circle r="4"/><circle r="4"/><circle r="4"/></g>
+    </svg>
+  </button>
+</section>
+
+<section class="steps">
+  <h2>Three commands join a device to your network</h2>
+  <ol>
+    <li><code>sudo riftdoor signup</code><p>Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>.</p></li>
+    <li><code>sudo riftdoor install</code><p>Riftdoor now runs in the background, and starts with the machine.</p></li>
+    <li><code>ssh me@nas.rift</code><p>Every device answers at its own name, as if it stood next to you.</p></li>
+  </ol>
+</section>
+
+<section class="facts">
+  <article>
+    <h2>Recording your traffic today won't help anyone tomorrow</h2>
+    <p>Traffic travels in WireGuard tunnels, and each pair of devices also agrees on a fresh key with ML-KEM-768, the post-quantum standard, every hour. A future quantum computer that breaks WireGuard's own key exchange still finds a locked door.</p>
+  </article>
+  <article>
+    <h2>The server passes sealed packets it has no key to</h2>
+    <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network.</p>
+  </article>
+  <article>
+    <h2>Your traffic can leave through any device you trust</h2>
+    <p>Offer one device as an exit, pick it on another, and all of that one's internet traffic goes out through it, name lookups included. If the exit goes away, traffic waits instead of going out in the open.</p>
+  </article>
+  <article>
+    <h2>Devices talk to each other directly whenever they can</h2>
+    <p>Riftdoor finds a way through home routers on both ends, so a file goes straight from one device to the other. Where a network blocks that, it goes through the server, still sealed, over the same port as the web.</p>
+  </article>
+</section>
+
+<section id="server">
+  <h2>Use our cloud for free, or run the same program as your own server</h2>
+  <p>Riftdoor Cloud is free for everyone, with no limit on devices. If you'd rather not use it, the binary you already have is also the server, and it needs a few megabytes of memory:</p>
+  <div class="command"><code id="serve">docker run -d --name riftdoor -v riftdoor:/data -p 127.0.0.1:8080:8080 -p 7433:7433/udp ghcr.io/backmeupplz/riftdoor</code><button type="button" data-copy="serve">Copy</button></div>
+  <p>Put HTTPS in front of it and add <code>--server https://vpn.example.com</code> when you sign up. The <a href="https://github.com/backmeupplz/riftdoor#run-the-server">README</a> has the details.</p>
+</section>
+
+<section class="honest">
+  <h2>What it doesn't do yet</h2>
+  <p>Riftdoor is new. It has no apps for Windows or phones yet, no rules about which of your devices may reach which, no subnet routing, and no IPv6 inside the network. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
+</section>
+
+<section id="privacy">
+  <h2>What Riftdoor Cloud knows about you</h2>
+  <p>It stores your email address, a hash that checks your password, your network's sealed key, and one sealed entry per device. While you're connected it also sees your IP address and which of your devices use the relay, how much and when, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything at once.</p>
+</section>
+</main>
+<footer>
+  <p>Riftdoor is open source under the MIT license.</p>
+  <p><a href="https://github.com/backmeupplz/riftdoor">Source</a> <a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">support@borodutch.com</a></p>
+</footer>
+</body>
+</html>
