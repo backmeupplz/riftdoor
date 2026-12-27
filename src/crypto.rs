@@ -1,0 +1,255 @@
+//! Every key in Riftdoor. DESIGN.md explains why each one exists.
+
+use std::sync::Arc;
+
+use ml_kem::{Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768};
+use ring::{aead, digest, hkdf, rand::SecureRandom};
+use rustls::crypto::{ActiveKeyExchange, CryptoProvider, SharedSecret, SupportedKxGroup};
+use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+pub type Key = [u8; 32];
+const SALT: usize = 24;
+const KEM_PK: usize = 1184;
+const KEM_CT: usize = 1088;
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    ring::rand::SystemRandom::new().fill(&mut b).expect("the system's random source works");
+    b
+}
+
+pub fn sha256(parts: &[&[u8]]) -> Key {
+    let mut c = digest::Context::new(&digest::SHA256);
+    parts.iter().for_each(|p| c.update(p));
+    c.finish().as_ref().try_into().expect("32 bytes")
+}
+
+/// HKDF-SHA256.
+pub fn derive(key: &[u8], salt: &[u8], info: &[&[u8]]) -> Key {
+    let mut out = [0; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
+        .extract(key)
+        .expand(info, hkdf::HKDF_SHA256)
+        .and_then(|okm| okm.fill(&mut out))
+        .expect("32 bytes is a valid HKDF length");
+    out
+}
+
+/// ChaCha20-Poly1305 under a key of its own per message, derived from a random 24-byte salt, so one long-lived key
+/// can seal any number of messages.
+pub fn seal(key: &Key, aad: &[u8], plain: &[u8]) -> Vec<u8> {
+    let salt = random::<SALT>();
+    let mut body = plain.to_vec();
+    message_key(key, &salt)
+        .seal_in_place_append_tag(aead::Nonce::assume_unique_for_key([0; 12]), aead::Aad::from(aad), &mut body)
+        .expect("messages are far below the cipher's limit");
+    [&salt[..], &body].concat()
+}
+
+pub fn open(key: &Key, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+    let (salt, body) = sealed.split_at_checked(SALT)?;
+    let mut body = body.to_vec();
+    let n = message_key(key, salt).open_in_place(aead::Nonce::assume_unique_for_key([0; 12]), aead::Aad::from(aad), &mut body).ok()?.len();
+    body.truncate(n);
+    Some(body)
+}
+
+fn message_key(key: &Key, salt: &[u8]) -> aead::LessSafeKey {
+    let k = derive(key, salt, &[b"riftdoor message"]);
+    aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &k).expect("32-byte key"))
+}
+
+/// What a password becomes: `auth` proves it to the server, `wrap` seals the network key and never leaves the device.
+/// Knowing one says nothing about the other.
+pub struct PasswordKeys {
+    pub auth: Key,
+    pub wrap: Key,
+}
+
+pub fn password_keys(email: &str, password: &str) -> PasswordKeys {
+    let params = argon2::Params::new(64 * 1024, 3, 1, Some(32)).expect("valid parameters");
+    let mut master = [0; 32];
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), &sha256(&[b"riftdoor v1", normal_email(email).as_bytes()]), &mut master)
+        .expect("valid lengths");
+    PasswordKeys { auth: derive(&master, b"", &[b"riftdoor auth"]), wrap: derive(&master, b"", &[b"riftdoor wrap"]) }
+}
+
+pub fn normal_email(email: &str) -> String {
+    email.trim().to_lowercase()
+}
+
+/// One ML-KEM-768 exchange between two devices, used once and dropped.
+pub struct Offer {
+    key: DecapsulationKey<MlKem768>,
+    pub public: Vec<u8>,
+}
+
+impl Default for Offer {
+    fn default() -> Self {
+        let key = DecapsulationKey::<MlKem768>::from_seed(random::<64>().into());
+        let public = key.encapsulation_key().to_bytes().to_vec();
+        Offer { key, public }
+    }
+}
+
+impl Offer {
+    /// The other end's answer gives the same preshared key it already has.
+    pub fn finish(&self, network: &Key, ids: (u64, u64), ct: &[u8]) -> Option<Key> {
+        let ss = self.key.decapsulate_slice(ct).ok()?;
+        Some(psk(network, ids, &ss, &self.public, ct))
+    }
+}
+
+/// Answers an offer: the ciphertext to send back, and the preshared key.
+pub fn answer(network: &Key, ids: (u64, u64), offer: &[u8]) -> Option<(Vec<u8>, Key)> {
+    let ek = EncapsulationKey::<MlKem768>::new(offer.try_into().ok()?).ok()?;
+    let (ct, ss) = ek.encapsulate_deterministic(&random::<32>().into());
+    Some((ct.to_vec(), psk(network, ids, &ss, offer, &ct)))
+}
+
+/// WireGuard's preshared key for a pair of devices. It needs both the network key (so the server can't sit in the
+/// middle) and this exchange's secret (so a network key stolen later doesn't open recorded traffic).
+fn psk(network: &Key, (offerer, answerer): (u64, u64), ss: &[u8], offer: &[u8], ct: &[u8]) -> Key {
+    let ikm = [&derive(network, b"", &[b"riftdoor psk"])[..], ss].concat();
+    derive(&ikm, &sha256(&[offer, ct]), &[b"riftdoor pair", &offerer.to_be_bytes(), &answerer.to_be_bytes()])
+}
+
+/// rustls that speaks X25519MLKEM768 and nothing else: a server without it is refused, not quietly downgraded to.
+pub fn tls_config() -> Arc<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    #[allow(deprecated)] // deprecated for having no post-quantum key exchange, which is added here
+    let mut provider: CryptoProvider = rustls::crypto::ring::default_provider();
+    provider.kx_groups = vec![&X25519MlKem768];
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("ring has TLS 1.3 suites")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+#[derive(Debug)]
+struct X25519MlKem768;
+
+struct Active {
+    kem: DecapsulationKey<MlKem768>,
+    x: StaticSecret,
+    share: Vec<u8>,
+}
+
+impl SupportedKxGroup for X25519MlKem768 {
+    fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
+        let Offer { key: kem, public } = Offer::default();
+        let x = StaticSecret::from(random::<32>());
+        let share = [&public[..], PublicKey::from(&x).as_bytes()].concat();
+        Ok(Box::new(Active { kem, x, share }))
+    }
+
+    fn name(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
+
+    fn usable_for_version(&self, v: ProtocolVersion) -> bool {
+        v == ProtocolVersion::TLSv1_3
+    }
+}
+
+impl ActiveKeyExchange for Active {
+    /// The server's share is ML-KEM ciphertext ‖ X25519 key; the secret is ML-KEM's ‖ X25519's.
+    fn complete(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, rustls::Error> {
+        let bad = || rustls::Error::from(PeerMisbehaved::InvalidKeyShare);
+        let (ct, x) = peer.split_at_checked(KEM_CT).ok_or_else(bad)?;
+        let x: Key = x.try_into().map_err(|_| bad())?;
+        let ss_m = self.kem.decapsulate_slice(ct).map_err(|_| bad())?;
+        let ss_x = self.x.diffie_hellman(&PublicKey::from(x));
+        if !ss_x.was_contributory() {
+            return Err(bad());
+        }
+        Ok(SharedSecret::from(&[&ss_m[..], ss_x.as_bytes()].concat()[..]))
+    }
+
+    fn pub_key(&self) -> &[u8] {
+        debug_assert_eq!(self.share.len(), KEM_PK + 32);
+        &self.share
+    }
+
+    fn group(&self) -> NamedGroup {
+        NamedGroup::X25519MLKEM768
+    }
+}
+
+/// RFC 6238 with SHA-1, six digits and 30-second steps, which every authenticator app reads. Gives the matching step,
+/// so the server can refuse a code it has already taken.
+pub fn totp_step(secret: &[u8], code: &str, now: u64) -> Option<u64> {
+    let step = now / 30;
+    (step.saturating_sub(1)..=step + 1).find(|&s| totp(secret, s) == code.trim())
+}
+
+pub fn totp(secret: &[u8], step: u64) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret);
+    let mac = ring::hmac::sign(&key, &step.to_be_bytes());
+    let mac = mac.as_ref();
+    let at = (mac[19] & 15) as usize;
+    let n = u32::from_be_bytes(mac[at..at + 4].try_into().expect("4 bytes")) & 0x7fff_ffff;
+    format!("{:06}", n % 1_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sealed_messages_open_only_as_sealed() {
+        let k = random();
+        let s = seal(&k, b"to:1", b"hello");
+        assert_eq!(open(&k, b"to:1", &s).unwrap(), b"hello");
+        assert!(open(&k, b"to:2", &s).is_none());
+        assert!(open(&random(), b"to:1", &s).is_none());
+        assert!(open(&k, b"to:1", &s[..s.len() - 1]).is_none());
+        assert!(open(&k, b"to:1", b"short").is_none());
+    }
+
+    #[test]
+    fn both_ends_get_the_same_key_and_nobody_else_does() {
+        let (net, ids, offer) = (random(), (1, 2), Offer::default());
+        let (ct, theirs) = answer(&net, ids, &offer.public).unwrap();
+        assert_eq!(offer.finish(&net, ids, &ct).unwrap(), theirs);
+        assert_ne!(offer.finish(&random(), ids, &ct).unwrap(), theirs, "a server without the network key");
+        assert_ne!(offer.finish(&net, (2, 1), &ct).unwrap(), theirs);
+        assert!(answer(&net, ids, &offer.public[1..]).is_none());
+    }
+
+    #[test]
+    fn password_keys_are_stable_and_separate() {
+        let a = password_keys(" Me@Example.com", "correct horse");
+        let b = password_keys("me@example.com", "correct horse");
+        assert_eq!((a.auth, a.wrap), (b.auth, b.wrap));
+        assert_ne!(a.auth, a.wrap);
+        assert_ne!(a.auth, password_keys("you@example.com", "correct horse").auth);
+    }
+
+    #[test]
+    fn rfc_6238_vectors() {
+        let secret = b"12345678901234567890";
+        assert_eq!(totp(secret, 59 / 30), "287082");
+        assert_eq!(totp(secret, 1111111109 / 30), "081804");
+        assert_eq!(totp_step(secret, "287082", 89), Some(1), "the step before still counts");
+        assert_eq!(totp_step(secret, "287082", 120), None);
+    }
+
+    /// What a server does with our TLS share.
+    #[test]
+    fn tls_hybrid_round_trip() {
+        let kx = X25519MlKem768.start().unwrap();
+        let ek = EncapsulationKey::<MlKem768>::new(kx.pub_key()[..KEM_PK].try_into().unwrap()).unwrap();
+        let (ct, ss_m) = ek.encapsulate_deterministic(&random::<32>().into());
+        let server = StaticSecret::from(random::<32>());
+        let ss_x = server.diffie_hellman(&PublicKey::from(<Key>::try_from(&kx.pub_key()[KEM_PK..]).unwrap()));
+        let ours = kx.complete(&[&ct[..], PublicKey::from(&server).as_bytes()].concat()).unwrap();
+        assert_eq!(ours.secret_bytes(), [&ss_m[..], ss_x.as_bytes()].concat());
+        assert!(X25519MlKem768.start().unwrap().complete(&ct).is_err());
+    }
+}

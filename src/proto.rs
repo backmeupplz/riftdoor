@@ -1,0 +1,275 @@
+//! What a device and a server say to each other over one connection. A frame is a big-endian u32 length, a kind byte
+//! and a body: JSON for `Msg`, or a device id followed by bytes the server passes on without reading.
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::Result;
+
+pub const MAX_FRAME: usize = 64 * 1024;
+/// The UDP question a device asks to learn its public address, and the answer.
+pub const WHOAMI: u8 = 0xD0;
+pub const YOUARE: u8 = 0xD1;
+/// A sealed message between two devices, straight over UDP.
+pub const PROBE: u8 = 0xD2;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Frame {
+    Msg(Msg),
+    /// A WireGuard packet, relayed while there is no direct path.
+    Packet(u64, Vec<u8>),
+    /// A sealed `Signal`, which sets a direct path up.
+    Signal(u64, Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Msg {
+    // To the server
+    Signup {
+        email: String,
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        #[serde(with = "hex")]
+        sealed: Vec<u8>,
+    },
+    Login {
+        email: String,
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        code: Option<String>,
+    },
+    /// `watch`: a command, not the device itself, so nobody sees it come online.
+    Hello {
+        #[serde(with = "hex")]
+        token: Vec<u8>,
+        watch: bool,
+    },
+    /// This device's address slot and sealed `Record`.
+    Put {
+        slot: u16,
+        #[serde(with = "hex")]
+        record: Vec<u8>,
+    },
+    Remove {
+        id: u64,
+    },
+    Password {
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        code: Option<String>,
+        #[serde(with = "hex")]
+        new_auth: Vec<u8>,
+        #[serde(with = "hex")]
+        sealed: Vec<u8>,
+    },
+    /// Turns two-factor sign-in on (`secret`, with a first `code` from it) or off (no `secret`).
+    TwoFactor {
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        #[serde(with = "hex")]
+        secret: Vec<u8>,
+        code: String,
+    },
+    DeleteAccount {
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        code: Option<String>,
+    },
+    // From the server
+    Session {
+        #[serde(with = "hex")]
+        token: Vec<u8>,
+        id: u64,
+        #[serde(with = "hex")]
+        sealed: Vec<u8>,
+    },
+    Peer {
+        id: u64,
+        slot: u16,
+        #[serde(with = "hex")]
+        record: Vec<u8>,
+        online: bool,
+    },
+    Gone {
+        id: u64,
+    },
+    /// Every device has been sent.
+    Ready {
+        slot: Option<u16>,
+        udp: u16,
+    },
+    Ok,
+    Error {
+        code: Code,
+        text: String,
+    },
+    /// Something a newer version says.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Code {
+    /// Wrong email, password or two-factor code.
+    Denied,
+    NeedCode,
+    /// The token is unknown: the device was removed.
+    SignedOut,
+    SlotTaken,
+    #[serde(other)]
+    Other,
+}
+
+/// What the devices of a network know about each other. Sealed with the network key, so the server can't read or
+/// change it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub name: String,
+    #[serde(with = "hex")]
+    pub key: Vec<u8>,
+    /// Lets the others send their internet traffic out through it.
+    pub exit: bool,
+}
+
+pub fn record_aad(id: u64, slot: u16) -> Vec<u8> {
+    [&b"record"[..], &id.to_be_bytes(), &slot.to_be_bytes()].concat()
+}
+
+/// From one device to another through the server, sealed with the network key.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Signal {
+    /// The device with the lower id makes the offers; the other asks for one.
+    Want,
+    Offer {
+        #[serde(with = "hex")]
+        key: Vec<u8>,
+    },
+    Answer {
+        #[serde(with = "hex")]
+        ct: Vec<u8>,
+    },
+    /// Where this device may be reached directly.
+    Addrs { addrs: Vec<std::net::SocketAddr> },
+}
+
+pub fn signal_aad(from: u64, to: u64) -> Vec<u8> {
+    [&b"signal"[..], &from.to_be_bytes(), &to.to_be_bytes()].concat()
+}
+
+impl Frame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![0; 4];
+        match self {
+            Frame::Msg(m) => {
+                out.push(0);
+                serde_json::to_writer(&mut out, m).expect("messages serialize");
+            }
+            Frame::Packet(id, body) | Frame::Signal(id, body) => {
+                out.push(if matches!(self, Frame::Packet(..)) { 1 } else { 2 });
+                out.extend(id.to_be_bytes());
+                out.extend(body);
+            }
+        }
+        let len = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&len.to_be_bytes());
+        out
+    }
+
+    fn decode(kind: u8, body: &[u8]) -> Result<Frame> {
+        let addressed = || -> Result<(u64, Vec<u8>)> {
+            let (id, body) = body.split_first_chunk().ok_or("short frame")?;
+            Ok((u64::from_be_bytes(*id), body.to_vec()))
+        };
+        Ok(match kind {
+            0 => Frame::Msg(serde_json::from_slice(body)?),
+            1 => addressed().map(|(id, b)| Frame::Packet(id, b))?,
+            2 => addressed().map(|(id, b)| Frame::Signal(id, b))?,
+            _ => return Err("unknown frame".into()),
+        })
+    }
+}
+
+/// Reads one frame. Not cancel-safe: give it a task of its own.
+pub async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
+    let len = r.read_u32().await? as usize;
+    if len == 0 || len > MAX_FRAME {
+        return Err("bad frame length".into());
+    }
+    let mut buf = vec![0; len];
+    r.read_exact(&mut buf).await?;
+    Frame::decode(buf[0], &buf[1..])
+}
+
+pub async fn write(w: &mut (impl AsyncWrite + Unpin), f: &Frame) -> Result<()> {
+    w.write_all(&f.encode()).await?;
+    Ok(w.flush().await?)
+}
+
+/// The head of an HTTP request or response, up to its blank line. Byte by byte, since what follows isn't HTTP;
+/// callers buffer the stream.
+pub async fn read_head(r: &mut (impl AsyncRead + Unpin)) -> Result<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 8192 {
+            return Err("oversized HTTP head".into());
+        }
+        head.push(r.read_u8().await?);
+    }
+    Ok(String::from_utf8(head)?)
+}
+
+/// The last value of a header, trimmed.
+pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).filter_map(|l| l.split_once(':')).filter(|(k, _)| k.eq_ignore_ascii_case(name)).last().map(|(_, v)| v.trim())
+}
+
+pub mod hex {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn encode(b: &[u8]) -> String {
+        b.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub fn decode(s: &str) -> Option<Vec<u8>> {
+        if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    }
+
+    pub fn serialize<S: Serializer>(b: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&encode(b))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        decode(&String::deserialize(d)?).ok_or_else(|| D::Error::custom("not hex"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frames_round_trip() {
+        let frames = [
+            Frame::Msg(Msg::Peer { id: u64::MAX, slot: 7, record: vec![0, 255], online: true }),
+            Frame::Packet(9, vec![1, 2, 3]),
+            Frame::Signal(1, vec![]),
+        ];
+        for f in frames {
+            assert_eq!(read(&mut &f.encode()[..]).await.unwrap(), f);
+        }
+        assert!(read(&mut &[0, 0, 0, 2, 1, 9][..]).await.is_err(), "too short for an id");
+        assert!(read(&mut &[255, 255, 255, 255, 0][..]).await.is_err(), "too long");
+    }
+
+    #[test]
+    fn hex_refuses_what_isnt() {
+        assert_eq!(hex::decode("00ff"), Some(vec![0, 255]));
+        assert!(hex::decode("0").is_none() && hex::decode("zz").is_none() && hex::decode("é").is_none());
+    }
+}

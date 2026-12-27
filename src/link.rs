@@ -1,0 +1,189 @@
+//! The connection to the server: TLS on the web's port, then our own frames, so it gets through any network that lets
+//! a browser out.
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
+
+use crate::Result;
+use crate::proto::{self, Code, Frame, Msg};
+
+pub struct Link {
+    pub r: Box<dyn AsyncRead + Send + Unpin>,
+    pub w: Box<dyn AsyncWrite + Send + Unpin>,
+    pub addr: SocketAddr,
+}
+
+/// `https://host[:port]`, or `http://` for a test server. Gives (TLS, host, port).
+pub fn parse_server(url: &str) -> Result<(bool, String, u16)> {
+    let (tls, rest) = match url.split_once("://") {
+        Some(("https", r)) => (true, r),
+        Some(("http", r)) => (false, r),
+        Some(_) => return Err("the server's address must start with https://".into()),
+        None => (true, url),
+    };
+    let rest = rest.trim_end_matches('/');
+    let default = if tls { 443 } else { 80 };
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h, p.parse().map_err(|_| "bad port in the server's address")?),
+        _ => (rest, default),
+    };
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty() || host.contains(['/', '@', ' ', '\r', '\n']) {
+        return Err("that isn't a server address, which looks like https://vpn.example.com".into());
+    }
+    Ok((tls, host.into(), port))
+}
+
+/// `known` keeps the server's last addresses: with an exit in use, looking its name up again may need the very tunnel
+/// this connection is there to set up.
+pub async fn connect(server: &str, known: &mut Vec<SocketAddr>) -> Result<Link> {
+    let (tls, host, port) = parse_server(server)?;
+    match timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port))).await {
+        Ok(Ok(found)) => *known = found.collect(),
+        Ok(Err(e)) if known.is_empty() => return Err(format!("{host}: {e}").into()),
+        Err(_) if known.is_empty() => return Err(format!("{host}: looking up its address took too long").into()),
+        _ => {}
+    }
+    let mut last: Box<dyn std::error::Error + Send + Sync> = format!("{host} has no address").into();
+    for &addr in known.iter() {
+        match timeout(Duration::from_secs(10), open(tls, &host, addr)).await {
+            Ok(Ok(link)) => return Ok(link),
+            Ok(Err(e)) => last = format!("{host} ({addr}): {e}").into(),
+            Err(_) => last = format!("{host} ({addr}): no answer").into(),
+        }
+    }
+    Err(last)
+}
+
+async fn open(tls: bool, host: &str, addr: SocketAddr) -> Result<Link> {
+    let socket = if addr.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
+    if !addr.ip().is_loopback() {
+        crate::tun::bypass(&socket2::SockRef::from(&socket), addr.is_ipv6());
+    }
+    let tcp = socket.connect(addr).await?;
+    tcp.set_nodelay(true)?;
+    let (mut r, mut w): (Box<dyn AsyncRead + Send + Unpin>, Box<dyn AsyncWrite + Send + Unpin>) = if tls {
+        let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
+        let tls = tokio_rustls::TlsConnector::from(crate::crypto::tls_config()).connect(name, tcp).await.map_err(|e| {
+            let old = "its HTTPS has no post-quantum key exchange (X25519MLKEM768), which Riftdoor requires: update its proxy or OpenSSL";
+            if e.to_string().contains("HandshakeFailure") { old.into() } else { e.to_string() }
+        })?;
+        let (r, w) = tokio::io::split(tls);
+        (Box::new(BufReader::new(r)), Box::new(w))
+    } else {
+        let (r, w) = tcp.into_split();
+        (Box::new(BufReader::new(r)), Box::new(w))
+    };
+    w.write_all(format!("GET /link HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: riftdoor\r\n\r\n").as_bytes()).await?;
+    w.flush().await?;
+    let head = proto::read_head(&mut r).await?;
+    if head.split(' ').nth(1) != Some("101") {
+        return Err(format!("this isn't a Riftdoor server (it answered \"{}\")", head.lines().next().unwrap_or("")).into());
+    }
+    Ok(Link { r, w, addr })
+}
+
+impl Link {
+    pub async fn send(&mut self, m: Msg) -> Result<()> {
+        proto::write(&mut self.w, &Frame::Msg(m)).await
+    }
+
+    pub async fn next(&mut self) -> Result<Msg> {
+        loop {
+            if let Frame::Msg(m) = timeout(Duration::from_secs(20), proto::read(&mut self.r)).await.map_err(|_| "the server didn't answer")?? {
+                return Ok(m);
+            }
+        }
+    }
+}
+
+pub enum Event {
+    /// Connected and signed in; the device list follows. The server's address, for its UDP port.
+    Up(SocketAddr),
+    Down(String),
+    Frame(Frame),
+    SignedOut(String),
+}
+
+/// Keeps the connection up for as long as the device runs. `kick` asks for a new one (the network changed).
+pub async fn keep(
+    server: String,
+    token: Vec<u8>,
+    mut out: mpsc::Receiver<Frame>,
+    events: mpsc::Sender<Event>,
+    kick: std::sync::Arc<tokio::sync::Notify>,
+) {
+    let (mut known, mut wait) = (Vec::new(), 1);
+    loop {
+        let started = std::time::Instant::now();
+        let why = match connect(&server, &mut known).await {
+            Ok(link) => match talk(link, &token, &mut out, &events, &kick).await {
+                Ok(()) => return, // the device stopped listening, or was removed
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
+        };
+        if events.send(Event::Down(why)).await.is_err() {
+            return;
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            wait = 1;
+        }
+        // Spread out, so a restarted server doesn't get everyone at once.
+        let jitter = u64::from(crate::crypto::random::<1>()[0]) * 4 * wait;
+        tokio::select! {
+            _ = sleep(Duration::from_millis(wait * 500 + jitter)) => wait = (wait * 2).min(32),
+            _ = kick.notified() => wait = 1,
+        }
+    }
+}
+
+async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events: &mpsc::Sender<Event>, kick: &tokio::sync::Notify) -> Result<()> {
+    let Link { mut r, mut w, addr } = link;
+    while out.try_recv().is_ok() {} // meant for the last connection
+    proto::write(&mut w, &Frame::Msg(Msg::Hello { token: token.to_vec(), watch: false })).await?;
+    if events.send(Event::Up(addr)).await.is_err() {
+        return Ok(());
+    }
+    let read = async {
+        loop {
+            // The server answers a keepalive every 25 seconds.
+            let f = timeout(Duration::from_secs(60), proto::read(&mut r)).await.map_err(|_| "the server went quiet")??;
+            if let Frame::Msg(Msg::Error { code: Code::SignedOut, text }) = f {
+                let _ = events.send(Event::SignedOut(text)).await;
+                return Ok(());
+            }
+            if events.send(Event::Frame(f)).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    let write = async {
+        loop {
+            let f = match timeout(Duration::from_secs(25), out.recv()).await {
+                Ok(Some(f)) => f,
+                Ok(None) => return Ok(()),
+                Err(_) => Frame::Msg(Msg::Ok),
+            };
+            timeout(Duration::from_secs(20), proto::write(&mut w, &f)).await.map_err(|_| "the server stopped reading")??;
+        }
+    };
+    tokio::select! { r = read => r, r = write => r, _ = kick.notified() => Err("the network changed".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_server;
+
+    #[test]
+    fn server_addresses() {
+        assert_eq!(parse_server("vpn.example.com").unwrap(), (true, "vpn.example.com".into(), 443));
+        assert_eq!(parse_server("https://a.b:8443/").unwrap(), (true, "a.b".into(), 8443));
+        assert_eq!(parse_server("http://[::1]:80").unwrap(), (false, "::1".into(), 80));
+        assert!(parse_server("ftp://a").is_err() && parse_server("https://").is_err() && parse_server("https://a/b").is_err());
+    }
+}

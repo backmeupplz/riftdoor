@@ -1,0 +1,39 @@
+# On the GitHub mirror, since these need root and Docker, which Forgejo's runners don't give a job.
+name: End to end
+on:
+  push:
+    paths: [src/**, tests/**, Cargo.*, .github/workflows/e2e.yml]
+permissions:
+  contents: read
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  containers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup update stable --no-self-update && rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+      - run: tests/e2e.sh target/x86_64-unknown-linux-musl/release/riftdoor
+  interface:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: rustup update stable --no-self-update && cargo test --locked --test network --no-run
+      - name: The real interface, names, routes and exit, as root
+        run: sudo -E env "PATH=$PATH" cargo test --locked --test network -- --ignored --nocapture

@@ -1,0 +1,901 @@
+//! A running device: moves packets between its network interface and the other devices, directly when it can and
+//! through the server when it can't. One task owns all of it.
+// ponytail: one core per device. Split sealing over threads if a server ever needs more than that gives.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use boringtun::noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon};
+use tokio::net::UdpSocket;
+use tokio::sync::{Notify, mpsc};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::Result;
+use crate::crypto::{self, Key, Offer};
+use crate::link::Event;
+use crate::proto::{self, Code, Frame, Msg, Record, Signal, hex};
+use crate::state::{self, Device, State, Status};
+use crate::tun::{self, Tun};
+
+const TICK: Duration = Duration::from_millis(500);
+/// A peer without traffic for this long is left alone: no pings, no port kept open.
+const IDLE: Duration = Duration::from_secs(120);
+/// How often a pair in use makes a fresh post-quantum key.
+const REKEY: Duration = Duration::from_secs(3600);
+/// A new tunnel that isn't used by the other end in this time never will be.
+const UNUSED: Duration = Duration::from_secs(10);
+/// Direct paths are pinged this often, and given up after three misses.
+const PING: Duration = Duration::from_secs(3);
+
+struct Wg {
+    tunn: Tunn,
+    index: u32,
+    since: Instant,
+}
+
+struct Peer {
+    id: u64,
+    slot: u16,
+    record: Record,
+    key: PublicKey,
+    online: bool,
+    /// Sent since the last (re)connection to the server.
+    listed: bool,
+    /// The tunnel in use, and the one a fresh key was just agreed for. The new one takes over once the other end uses
+    /// it, so a key change loses nothing.
+    cur: Option<Wg>,
+    next: Option<Wg>,
+    offer: Option<(Offer, Instant)>,
+    asked: Option<Instant>,
+    waiting: VecDeque<Vec<u8>>,
+    path: Path,
+    last_use: Option<Instant>,
+    /// Since when we've been sending with nothing coming back.
+    unanswered: Option<Instant>,
+    sent: u64,
+    received: u64,
+}
+
+#[derive(Default)]
+struct Path {
+    direct: Option<(SocketAddr, Duration)>,
+    last_pong: Option<Instant>,
+    candidates: Vec<SocketAddr>,
+    pings: HashMap<u64, (SocketAddr, Instant)>,
+    /// When looking for a direct path began: eager at first, then only now and then.
+    since: Option<Instant>,
+    tried: Option<Instant>,
+    told: Option<Instant>,
+}
+
+/// The ways out, apart from the peers so both can be borrowed at once.
+struct Out {
+    udp: UdpSocket,
+    v6: bool,
+    link: mpsc::Sender<Frame>,
+}
+
+struct Node {
+    dir: PathBuf,
+    state: State,
+    changed: Option<SystemTime>,
+    tun: Tun,
+    out: Out,
+    key: StaticSecret,
+    public: PublicKey,
+    network: Key,
+    signal_key: Key,
+    probe_key: Key,
+    slot: Option<u16>,
+    connected: bool,
+    note: String,
+    server_udp: Option<SocketAddr>,
+    /// Our address as the server sees it, and as this machine does.
+    seen: Option<SocketAddr>,
+    local: Vec<SocketAddr>,
+    peers: HashMap<u64, Peer>,
+    by_index: HashMap<u32, u64>,
+    next_index: u32,
+    kick: Arc<Notify>,
+    /// A new login took this device's place.
+    replaced: bool,
+    dirty: bool,
+    last_status: Status,
+    ticks: u64,
+    last_tick: Instant,
+}
+
+fn older(t: Option<Instant>, d: Duration) -> bool {
+    t.is_none_or(|t| t.elapsed() > d)
+}
+
+/// Runs this device until `stop`, or until it is signed out.
+pub async fn run(dir: PathBuf, tun: Tun, stop: impl Future<Output = ()>) -> Result<()> {
+    let state = state::load(&dir)?;
+    let (link, frames) = mpsc::channel(1024);
+    let (events_in, mut events) = mpsc::channel(1024);
+    let kick = Arc::new(Notify::new());
+    let keeper = tokio::spawn(crate::link::keep(state.server.clone(), state.token.clone(), frames, events_in, kick.clone()));
+    let (udp, v6) = udp_socket()?;
+    let network: Key = state.network[..].try_into()?;
+    let key = StaticSecret::from(<Key>::try_from(&state.key[..])?);
+    let mut node = Node {
+        changed: modified(&dir),
+        dir,
+        tun,
+        out: Out { udp, v6, link },
+        public: PublicKey::from(&key),
+        key,
+        network,
+        signal_key: crypto::derive(&network, b"", &[b"riftdoor signal"]),
+        probe_key: crypto::derive(&network, b"", &[b"riftdoor probe"]),
+        slot: None,
+        connected: false,
+        note: "connecting".into(),
+        server_udp: None,
+        seen: None,
+        local: Vec::new(),
+        peers: HashMap::new(),
+        by_index: HashMap::new(),
+        next_index: 1,
+        kick,
+        replaced: false,
+        dirty: true,
+        last_status: Status::default(),
+        ticks: 0,
+        last_tick: Instant::now(),
+        state,
+    };
+    let mut tick = tokio::time::interval(TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
+    tokio::pin!(stop);
+    let result: Result<()> = loop {
+        tokio::select! {
+            r = node.tun.recv(&mut a) => {
+                let mut n = match r { Ok(n) => n, Err(e) => break Err(format!("the network interface failed: {e}").into()) };
+                // Whatever else is ready goes along, without a trip through the scheduler for each packet.
+                for _ in 0..64 {
+                    node.on_tun(&a[..n]);
+                    match node.tun.try_recv(&mut a) { Ok(more) => n = more, Err(_) => break }
+                }
+            }
+            r = node.out.udp.recv_from(&mut b) => {
+                // An error here is an ICMP answer to an earlier packet: that path is dead, and its pings will show it.
+                let Ok((mut n, mut from)) = r else { continue };
+                for _ in 0..64 {
+                    node.on_udp(&b[..n], from);
+                    match node.out.udp.try_recv_from(&mut b) { Ok(more) => (n, from) = more, Err(_) => break }
+                }
+            }
+            Some(e) = events.recv() => node.on_event(e),
+            _ = tick.tick() => {
+                node.on_tick();
+                if node.replaced {
+                    break Err("this device signed in again, so starting over".into()); // the service manager restarts us
+                }
+            }
+            _ = &mut stop => break Ok(()),
+        }
+    };
+    keeper.abort();
+    node.connected = false;
+    node.note = match &result {
+        Ok(()) => "stopped".into(),
+        Err(e) => e.to_string(),
+    };
+    node.write_status();
+    result
+}
+
+fn modified(dir: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(dir.join("state.json")).and_then(|m| m.modified()).ok()
+}
+
+/// One socket for both IP versions, or IPv4 alone where there's no IPv6.
+fn udp_socket() -> Result<(UdpSocket, bool)> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let make = |v6: bool| -> std::io::Result<Socket> {
+        let s = Socket::new(if v6 { Domain::IPV6 } else { Domain::IPV4 }, Type::DGRAM, Some(Protocol::UDP))?;
+        if v6 {
+            s.set_only_v6(false)?;
+        }
+        s.set_nonblocking(true)?;
+        let any: SocketAddr = if v6 { "[::]:0" } else { "0.0.0.0:0" }.parse().expect("an address");
+        s.bind(&any.into())?;
+        // Room for bursts; the system caps this at what it allows.
+        let _ = (s.set_recv_buffer_size(1 << 21), s.set_send_buffer_size(1 << 21));
+        tun::bypass(&(&s).into(), v6);
+        Ok(s)
+    };
+    let (s, v6) = make(true).map(|s| (s, true)).or_else(|_| make(false).map(|s| (s, false)))?;
+    Ok((UdpSocket::from_std(s.into())?, v6))
+}
+
+impl Out {
+    fn udp(&self, data: &[u8], to: SocketAddr) {
+        let to = match to.ip() {
+            IpAddr::V4(ip) if self.v6 => SocketAddr::new(ip.to_ipv6_mapped().into(), to.port()),
+            _ => to,
+        };
+        let _ = self.udp.try_send_to(data, to); // a full buffer or a dead path drops it, as any network may
+    }
+
+    fn wg(&self, id: u64, path: &Path, data: &[u8]) {
+        match path.direct {
+            Some((to, _)) => self.udp(data, to),
+            None => drop(self.link.try_send(Frame::Packet(id, data.to_vec()))),
+        }
+    }
+}
+
+impl Node {
+    fn on_event(&mut self, e: Event) {
+        match e {
+            Event::Up(server) => {
+                self.server_udp = Some(server);
+                self.peers.values_mut().for_each(|p| p.listed = false);
+            }
+            Event::Down(why) => {
+                self.connected = false;
+                self.note = why;
+            }
+            // Stays up, off the network, until someone signs this device in again.
+            Event::SignedOut(why) => {
+                self.connected = false;
+                self.note = why;
+                self.state.exit = None;
+                self.tun.use_exit(false);
+                self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.forget(id));
+            }
+            Event::Frame(Frame::Packet(_, data)) => self.on_wg(&data),
+            Event::Frame(Frame::Signal(from, sealed)) => {
+                let me = self.state.id;
+                if let Some(s) = crypto::open(&self.signal_key, &proto::signal_aad(from, me), &sealed)
+                    && let Ok(s) = serde_json::from_slice(&s)
+                {
+                    self.on_signal(from, s);
+                }
+            }
+            Event::Frame(Frame::Msg(m)) => self.on_msg(m),
+        }
+        self.dirty = true;
+    }
+
+    fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::Peer { id, slot, record, online } => {
+                let opened = crypto::open(&self.network, &proto::record_aad(id, slot), &record);
+                let record: Option<Record> = opened.and_then(|r| serde_json::from_slice(&r).ok());
+                let key = record.as_ref().and_then(|r| <Key>::try_from(&r.key[..]).ok());
+                let (Some(record), Some(key)) = (record, key.map(PublicKey::from)) else {
+                    eprintln!("ignoring a device this network's key didn't sign up");
+                    return;
+                };
+                if self.peers.get(&id).is_some_and(|p| p.key != key) {
+                    self.forget(id);
+                }
+                let p = self.peers.entry(id).or_insert_with(|| Peer {
+                    id,
+                    slot,
+                    key,
+                    online,
+                    listed: true,
+                    cur: None,
+                    next: None,
+                    offer: None,
+                    asked: None,
+                    waiting: VecDeque::new(),
+                    path: Path::default(),
+                    last_use: None,
+                    unanswered: None,
+                    sent: 0,
+                    received: 0,
+                    record: record.clone(),
+                });
+                if online && !p.online {
+                    // Back from somewhere: its old address may be dead, and it won't answer what we asked before.
+                    p.path = Path { since: Some(Instant::now()), ..Path::default() };
+                    (p.asked, p.offer) = (None, None);
+                }
+                (p.slot, p.record, p.online, p.listed) = (slot, record, online, true);
+                // It may have restarted and lost its end of the tunnel; a fresh key costs nothing if it hasn't.
+                if online && p.cur.is_some() {
+                    self.negotiate(id);
+                }
+            }
+            Msg::Gone { id } => self.forget(id),
+            Msg::Ready { slot, udp } => {
+                let gone: Vec<_> = self.peers.values().filter(|p| !p.listed).map(|p| p.id).collect();
+                gone.into_iter().for_each(|id| self.forget(id));
+                if let Some(s) = &mut self.server_udp {
+                    s.set_port(udp);
+                }
+                self.connected = true;
+                self.note.clear();
+                self.slot = slot;
+                self.ask_address();
+                self.put();
+            }
+            Msg::Error { code: Code::SlotTaken, .. } => {
+                self.slot = None;
+                self.put();
+            }
+            Msg::Error { text, .. } => self.note = text,
+            _ => {}
+        }
+    }
+
+    /// Tells the server, and through it the others, who we are, at the first free address if we have none yet.
+    fn put(&mut self) {
+        let taken: std::collections::HashSet<u16> = self.peers.values().map(|p| p.slot).collect();
+        let Some(slot) = self.slot.or_else(|| (1..u16::MAX).find(|s| !taken.contains(s))) else {
+            self.note = "this network has no free address left".into();
+            return;
+        };
+        self.slot = Some(slot);
+        if let Err(e) = self.tun.set_address(tun::ip(slot)) {
+            self.note = e.to_string();
+            eprintln!("{e}");
+        }
+        if let Err(e) = self.tun.offer_exit(self.state.offer_exit) {
+            self.note = format!("can't be an exit: {e}");
+            eprintln!("{}", self.note);
+        }
+        let record = Record { name: self.state.name.clone(), key: self.public.as_bytes().to_vec(), exit: self.state.offer_exit };
+        let record = serde_json::to_vec(&record).expect("a record serializes");
+        let record = crypto::seal(&self.network, &proto::record_aad(self.state.id, slot), &record);
+        let _ = self.out.link.try_send(Frame::Msg(Msg::Put { slot, record }));
+        self.dirty = true;
+    }
+
+    fn forget(&mut self, id: u64) {
+        if let Some(p) = self.peers.remove(&id) {
+            for w in [p.cur, p.next].into_iter().flatten() {
+                self.by_index.remove(&w.index);
+            }
+        }
+        self.dirty = true;
+    }
+
+    // ---- Packets ----
+
+    fn on_tun(&mut self, packet: &[u8]) {
+        let Some((_, dst)) = ipv4(packet) else { return };
+        let id = match tun::slot(dst) {
+            Some(slot) => self.peers.values().find(|p| p.slot == slot).map(|p| p.id),
+            None => self.exit(),
+        };
+        let Some(p) = id.and_then(|id| self.peers.get_mut(&id)) else { return };
+        let id = p.id;
+        if older(p.last_use, IDLE) {
+            p.path = Path { candidates: std::mem::take(&mut p.path.candidates), since: Some(Instant::now()), ..Path::default() };
+        }
+        p.last_use = Some(Instant::now());
+        p.sent += packet.len() as u64;
+        p.unanswered.get_or_insert_with(Instant::now);
+        let mut buf = [0; 2048];
+        if packet.len() + 32 > buf.len() {
+            return; // larger than the interface's MTU
+        }
+        match &mut p.cur {
+            Some(w) => {
+                if let TunnResult::WriteToNetwork(d) = w.tunn.encapsulate(packet, &mut buf) {
+                    self.out.wg(id, &p.path, d);
+                }
+            }
+            None => {
+                if p.waiting.len() == 64 {
+                    p.waiting.pop_front();
+                }
+                p.waiting.push_back(packet.to_vec());
+                self.negotiate(id);
+            }
+        }
+        if self.peers[&id].path.told.is_none() {
+            self.find_path(id);
+        }
+    }
+
+    /// The device internet traffic goes through, if one is chosen and willing.
+    fn exit(&self) -> Option<u64> {
+        self.state.exit.filter(|id| self.peers.get(id).is_some_and(|p| p.record.exit))
+    }
+
+    fn on_udp(&mut self, data: &[u8], from: SocketAddr) {
+        let from = SocketAddr::new(from.ip().to_canonical(), from.port());
+        match data.first() {
+            Some(1..=4) => self.on_wg(data),
+            Some(&proto::PROBE) => self.on_probe(&data[1..], from),
+            Some(&proto::YOUARE) if self.server_udp == Some(from) => {
+                let seen = data.get(9..).and_then(|a| std::str::from_utf8(a).ok()?.parse().ok());
+                if seen.is_some() && self.seen != seen {
+                    self.seen = seen;
+                    self.tell_all();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A WireGuard packet, whichever way it came: the packet itself proves who sent it.
+    fn on_wg(&mut self, data: &[u8]) {
+        let (id, is_next, confirms) = match Tunn::parse_incoming_packet(data) {
+            Ok(Packet::HandshakeInit(init)) => {
+                let Ok(h) = parse_handshake_anon(&self.key, &self.public, &init) else { return };
+                let Some(p) = self.peers.values().find(|p| *p.key.as_bytes() == h.peer_static_public) else { return };
+                (p.id, p.next.is_some(), false)
+            }
+            Ok(Packet::HandshakeResponse(p)) => self.whose(p.receiver_idx, true),
+            Ok(Packet::PacketCookieReply(p)) => self.whose(p.receiver_idx, false),
+            Ok(Packet::PacketData(p)) => self.whose(p.receiver_idx, true),
+            Err(_) => return,
+        };
+        let me = self.slot.map(tun::ip);
+        let (exit, offering) = (self.exit() == Some(id), self.state.offer_exit);
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        let Some(w) = (if is_next { &mut p.next } else { &mut p.cur }) else { return };
+        let mut buf = vec![0; data.len().max(256) + 32];
+        let mut input = data;
+        loop {
+            match w.tunn.decapsulate(None, input, &mut buf) {
+                TunnResult::WriteToNetwork(d) => {
+                    self.out.wg(id, &p.path, d);
+                    input = &[]; // it may have more to send
+                    continue;
+                }
+                TunnResult::WriteToTunnelV4(packet, src) => {
+                    let Some((_, dst)) = ipv4(packet) else { return };
+                    let from_it = src == tun::ip(p.slot);
+                    let to_me = Some(dst) == me && (from_it || (exit && tun::slot(src).is_none()));
+                    let through_me = offering && from_it && tun::slot(dst).is_none();
+                    if to_me || through_me {
+                        self.tun.send(packet);
+                        p.received += packet.len() as u64;
+                        if older(p.last_use, IDLE) {
+                            p.path.since = Some(Instant::now());
+                        }
+                        p.last_use = Some(Instant::now());
+                    }
+                }
+                TunnResult::Err(_) => return,
+                TunnResult::Done | TunnResult::WriteToTunnelV6(..) => {}
+            }
+            break;
+        }
+        p.unanswered = None;
+        if is_next && confirms {
+            let old = std::mem::replace(&mut p.cur, p.next.take());
+            p.offer = None;
+            if let Some(old) = old {
+                self.by_index.remove(&old.index);
+            }
+            let waiting = std::mem::take(&mut p.waiting);
+            let mut buf = [0; 2048];
+            for packet in waiting {
+                if let Some(w) = &mut p.cur
+                    && let TunnResult::WriteToNetwork(d) = w.tunn.encapsulate(&packet, &mut buf)
+                {
+                    self.out.wg(id, &p.path, d);
+                }
+            }
+        }
+    }
+
+    /// Whose tunnel a receiver index belongs to, and whether it's the one not in use yet.
+    fn whose(&self, index: u32, confirms: bool) -> (u64, bool, bool) {
+        let id = self.by_index.get(&(index >> 8)).copied().unwrap_or_default();
+        let next = self.peers.get(&id).and_then(|p| p.next.as_ref()).is_some_and(|w| w.index == index >> 8);
+        (id, next, confirms)
+    }
+
+    // ---- Keys ----
+
+    /// Starts agreeing on a key with a peer, unless that's under way.
+    fn negotiate(&mut self, id: u64) {
+        let me = self.state.id;
+        let Some(p) = self.peers.get_mut(&id).filter(|p| p.online && p.next.is_none()) else { return };
+        if !older(p.asked, Duration::from_secs(3)) {
+            return;
+        }
+        p.asked = Some(Instant::now());
+        if me > id {
+            return self.signal(id, &Signal::Want);
+        }
+        let offer = Offer::default();
+        let key = offer.public.clone();
+        p.offer = Some((offer, Instant::now()));
+        self.signal(id, &Signal::Offer { key });
+    }
+
+    fn signal(&self, to: u64, s: &Signal) {
+        let s = serde_json::to_vec(s).expect("a signal serializes");
+        let _ = self.out.link.try_send(Frame::Signal(to, crypto::seal(&self.signal_key, &proto::signal_aad(self.state.id, to), &s)));
+    }
+
+    fn on_signal(&mut self, from: u64, s: Signal) {
+        let me = self.state.id;
+        let Some(p) = self.peers.get_mut(&from) else { return };
+        match s {
+            Signal::Want if me < from => self.negotiate(from),
+            Signal::Offer { key } if me > from => {
+                if let Some((ct, psk)) = crypto::answer(&self.network, (from, me), &key) {
+                    self.new_tunnel(from, psk);
+                    self.signal(from, &Signal::Answer { ct });
+                }
+            }
+            Signal::Answer { ct } if me < from => {
+                let Some(psk) = p.offer.take().and_then(|(o, _)| o.finish(&self.network, (me, from), &ct)) else { return };
+                self.new_tunnel(from, psk);
+                let p = self.peers.get_mut(&from).expect("looked up above");
+                let mut buf = [0; 256];
+                if let Some(w) = &mut p.next
+                    && let TunnResult::WriteToNetwork(d) = w.tunn.format_handshake_initiation(&mut buf, false)
+                {
+                    self.out.wg(from, &p.path, d);
+                }
+            }
+            Signal::Addrs { addrs } => {
+                p.path.candidates = addrs.into_iter().filter(usable).take(16).collect();
+                if p.path.direct.is_none() {
+                    self.ping_all(from);
+                }
+                if older(self.peers[&from].path.told, Duration::from_secs(5)) {
+                    self.tell(from);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn new_tunnel(&mut self, id: u64, psk: Key) {
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        let index = self.next_index;
+        self.next_index = (index + 1) & 0xff_ffff; // WireGuard keeps the low byte of the 32 for itself
+        self.by_index.insert(index, id);
+        let tunn = Tunn::new(self.key.clone(), p.key, Some(psk), None, index, None);
+        if let Some(old) = p.next.replace(Wg { tunn, index, since: Instant::now() }) {
+            self.by_index.remove(&old.index);
+        }
+    }
+
+    // ---- Direct paths ----
+
+    fn ask_address(&self) {
+        if let Some(server) = self.server_udp {
+            let mut q = [0; 64];
+            q[0] = proto::WHOAMI;
+            q[1..9].copy_from_slice(&crypto::random::<8>());
+            self.out.udp(&q, server);
+        }
+    }
+
+    /// Sends the peer the addresses we may be reached at.
+    fn tell(&mut self, id: u64) {
+        let addrs = self.local.iter().chain(&self.seen).copied().collect();
+        self.signal(id, &Signal::Addrs { addrs });
+        if let Some(p) = self.peers.get_mut(&id) {
+            p.path.told = Some(Instant::now());
+        }
+    }
+
+    fn tell_all(&mut self) {
+        let active: Vec<_> = self.peers.values().filter(|p| !older(p.last_use, IDLE)).map(|p| p.id).collect();
+        active.into_iter().for_each(|id| self.tell(id));
+    }
+
+    fn find_path(&mut self, id: u64) {
+        self.tell(id);
+        self.ping_all(id);
+    }
+
+    fn ping_all(&mut self, id: u64) {
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        p.path.tried = Some(Instant::now());
+        for to in p.path.candidates.clone() {
+            self.ping(id, to);
+        }
+    }
+
+    fn ping(&mut self, id: u64, to: SocketAddr) {
+        let nonce = u64::from_be_bytes(crypto::random());
+        if let Some(p) = self.peers.get_mut(&id) {
+            p.path.pings.insert(nonce, (to, Instant::now()));
+            self.probe(0, id, nonce, to);
+        }
+    }
+
+    fn probe(&self, kind: u8, id: u64, nonce: u64, to: SocketAddr) {
+        let body = [&[kind][..], &self.state.id.to_be_bytes(), &id.to_be_bytes(), &nonce.to_be_bytes()].concat();
+        self.out.udp(&[&[proto::PROBE], &crypto::seal(&self.probe_key, b"", &body)[..]].concat(), to);
+    }
+
+    fn on_probe(&mut self, sealed: &[u8], from: SocketAddr) {
+        let Some(body) = crypto::open(&self.probe_key, b"", sealed).filter(|b| b.len() == 25) else { return };
+        let word = |i: usize| u64::from_be_bytes(body[i..i + 8].try_into().expect("8 bytes"));
+        let (id, to, nonce) = (word(1), word(9), word(17));
+        let Some(p) = self.peers.get_mut(&id).filter(|_| to == self.state.id) else { return };
+        if body[0] == 0 {
+            let known = p.path.candidates.contains(&from);
+            // It got through to us from an address nobody told us of: its NAT opened a new port. Try that way back.
+            if !known && p.path.direct.is_none() && p.path.candidates.len() < 32 {
+                p.path.candidates.push(from);
+                self.ping(id, from);
+            }
+            return self.probe(1, id, nonce, from);
+        }
+        let Some((_, at)) = p.path.pings.remove(&nonce).filter(|(to, _)| *to == from) else { return };
+        let rtt = at.elapsed();
+        match &mut p.path.direct {
+            Some((addr, best)) if *addr == from => *best = (*best * 3 + rtt) / 4,
+            // Another path has to be clearly faster, or two alike would flip back and forth.
+            Some((_, best)) if rtt + Duration::from_millis(1) > *best * 7 / 10 => return,
+            d => {
+                *d = Some((from, rtt));
+                self.dirty = true;
+            }
+        }
+        p.path.last_pong = Some(Instant::now());
+    }
+
+    // ---- Upkeep ----
+
+    fn on_tick(&mut self) {
+        self.ticks += 1;
+        // Asleep until now: the server's connection is dead, whatever it says.
+        if self.last_tick.elapsed() > Duration::from_secs(15) {
+            self.kick.notify_one();
+        }
+        self.last_tick = Instant::now();
+        if self.ticks % 10 == 1 {
+            let local = self.local_addresses();
+            if local != self.local {
+                // Another network: every path starts over, and the server's connection with them.
+                if !self.local.is_empty() {
+                    self.kick.notify_one();
+                    self.peers.values_mut().for_each(|p| p.path.direct = None);
+                }
+                tun::bypass(&(&self.out.udp).into(), self.out.v6);
+                self.local = local;
+                self.ask_address();
+                self.tell_all();
+            }
+        }
+        if self.ticks.is_multiple_of(40) {
+            self.ask_address(); // keeps the port open in our NAT too
+        }
+        if self.ticks.is_multiple_of(2) {
+            self.reload();
+        }
+        self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.tend(id));
+        if self.dirty || self.ticks.is_multiple_of(6) {
+            self.dirty = false;
+            let names = self.names();
+            let list: Vec<_> = names.iter().map(|(id, n)| (self.peers.get(id).map(|p| p.slot).or(self.slot), n)).collect();
+            self.tun.set_names(&list.into_iter().filter_map(|(s, n)| Some((tun::ip(s?), n.clone()))).collect::<Vec<_>>());
+            self.write_status();
+        }
+    }
+
+    fn tend(&mut self, id: u64) {
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        let mut buf = [0; 2048];
+        for slot in [&mut p.cur, &mut p.next] {
+            let Some(w) = slot else { continue };
+            match w.tunn.update_timers(&mut buf) {
+                TunnResult::WriteToNetwork(d) => self.out.wg(id, &p.path, d),
+                TunnResult::Err(boringtun::noise::errors::WireGuardError::ConnectionExpired) => {
+                    self.by_index.remove(&w.index);
+                    *slot = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(w) = p.next.take_if(|w| w.since.elapsed() > UNUSED) {
+            self.by_index.remove(&w.index);
+        }
+        p.path.pings.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(10));
+        if older(p.last_use, IDLE) {
+            p.waiting.clear();
+            p.path.direct = None;
+            return;
+        }
+        let stale = p.cur.as_ref().is_some_and(|w| w.since.elapsed() > REKEY);
+        // Sending into silence: the other end may have lost its tunnel. A live one says something every 10 seconds.
+        let silent = p.unanswered.is_some_and(|t| t.elapsed() > Duration::from_secs(15));
+        let negotiate = stale || silent || (p.cur.is_none() && !p.waiting.is_empty());
+        let mut ping = None;
+        let mut look = false;
+        if let Some((addr, _)) = p.path.direct {
+            if older(p.path.last_pong, PING * 3) {
+                p.path.direct = None;
+                p.path.since = Some(Instant::now());
+                self.dirty = true;
+            } else if older(p.path.last_pong, PING) {
+                ping = Some(addr);
+            }
+        }
+        let eager = p.path.since.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+        if p.path.direct.is_none() || older(p.path.tried, Duration::from_secs(60)) {
+            look = older(p.path.tried, if eager { Duration::from_secs(1) } else { Duration::from_secs(30) });
+        }
+        let tell = look && older(p.path.told, if eager { Duration::from_secs(5) } else { Duration::from_secs(30) });
+        if negotiate {
+            self.negotiate(id);
+        }
+        if let Some(addr) = ping {
+            self.ping(id, addr);
+        }
+        if tell {
+            self.tell(id);
+        }
+        if look {
+            self.ping_all(id);
+        }
+    }
+
+    /// Picks up what a command changed.
+    fn reload(&mut self) {
+        let changed = modified(&self.dir);
+        if changed != self.changed {
+            self.changed = changed;
+            match state::load(&self.dir) {
+                Ok(new) if new.id == self.state.id => {
+                    let told = (&new.name, new.offer_exit) != (&self.state.name, self.state.offer_exit);
+                    self.state = new;
+                    if told && self.connected {
+                        self.put();
+                    }
+                    self.dirty = true;
+                }
+                Ok(_) => self.replaced = true,
+                Err(e) => self.note = e.to_string(),
+            }
+        }
+        // Once on, it stays on while the exit or the server is away: traffic waits rather than going out in the open.
+        let want = self.state.exit.is_some() && (self.exit().is_some() || self.tun.using_exit());
+        if want != self.tun.using_exit() {
+            self.tun.use_exit(want);
+            tun::bypass(&(&self.out.udp).into(), self.out.v6);
+            self.kick.notify_one(); // the server's connection too
+        }
+    }
+
+    /// The addresses this machine sends from, found by asking the system for a route; nothing is sent.
+    // ponytail: only the main interface of each IP version. List them all if a second LAN ever needs a direct path.
+    fn local_addresses(&self) -> Vec<SocketAddr> {
+        let Ok(port) = self.out.udp.local_addr().map(|a| a.port()) else { return Vec::new() };
+        let far = ["9.9.9.9:53", "[2620:fe::fe]:53"].into_iter().filter_map(|a| a.parse().ok()).chain(self.server_udp);
+        let mut found: Vec<SocketAddr> = Vec::new();
+        for to in far {
+            let any = if to.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+            let Ok(s) = std::net::UdpSocket::bind(any) else { continue };
+            if !to.ip().is_loopback() {
+                tun::bypass(&(&s).into(), to.is_ipv6());
+            }
+            if s.connect(to).is_ok()
+                && let Ok(a) = s.local_addr()
+            {
+                let a = SocketAddr::new(a.ip(), port);
+                if usable(&a) && !found.contains(&a) {
+                    found.push(a);
+                }
+            }
+        }
+        found
+    }
+
+    /// A name of its own for every device, ours too: lowercase, with a number where two would be the same.
+    fn names(&self) -> BTreeMap<u64, String> {
+        let me = (self.state.id, &self.state.name);
+        let mut all: Vec<_> = self.peers.values().map(|p| (p.id, &p.record.name)).chain([me]).collect();
+        all.sort();
+        let (mut used, mut out) = (std::collections::HashSet::new(), BTreeMap::new());
+        for (id, name) in all {
+            let base = clean_name(name);
+            let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !used.contains(n)).expect("endless");
+            used.insert(name.clone());
+            out.insert(id, name);
+        }
+        out
+    }
+
+    fn write_status(&mut self) {
+        let names = self.names();
+        let mut devices: Vec<_> = self
+            .peers
+            .values()
+            .map(|p| Device {
+                id: p.id,
+                name: names[&p.id].clone(),
+                ip: tun::ip(p.slot),
+                online: p.online,
+                exit: p.record.exit,
+                using_exit: self.state.exit == Some(p.id),
+                path: match (&p.path.direct, &p.cur) {
+                    (Some((a, rtt)), Some(_)) => format!("direct {a} {:.1} ms", rtt.as_secs_f64() * 1000.0),
+                    (None, Some(_)) if !older(p.last_use, IDLE) => "relay".into(),
+                    _ => String::new(),
+                },
+                sent: p.sent,
+                received: p.received,
+            })
+            .collect();
+        devices.sort_by_key(|d| d.ip);
+        let ip = self.slot.map(tun::ip);
+        let status = Status { connected: self.connected, name: names[&self.state.id].clone(), ip, note: self.note.clone(), devices };
+        if status != self.last_status {
+            let body = serde_json::to_vec(&status).expect("a status serializes");
+            if let Err(e) = state::write(&self.dir, "status.json", &body, 0o644) {
+                eprintln!("{e}");
+            }
+            self.last_status = status;
+        }
+    }
+}
+
+/// Source and destination of an IPv4 packet.
+fn ipv4(p: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let at = |i: usize| <[u8; 4]>::try_from(&p[i..i + 4]).map(Ipv4Addr::from).ok();
+    (p.len() >= 20 && p[0] >> 4 == 4).then(|| Some((at(12)?, at(16)?)))?
+}
+
+/// Not an address inside a tunnel, ours or Tailscale's: a path through those would go in circles.
+fn usable(a: &SocketAddr) -> bool {
+    match a.ip() {
+        IpAddr::V4(ip) => {
+            tun::slot(ip).is_none()
+                && !(ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && !ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_unicast_link_local() && ip.segments()[..3] != [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+pub fn clean_name(name: &str) -> String {
+    let dashed: String =
+        name.trim_end_matches(".local").chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let words: Vec<_> = dashed.split('-').filter(|w| !w.is_empty()).collect();
+    let name: String = words.join("-").chars().take(40).collect();
+    if name.is_empty() { "device".into() } else { name.trim_end_matches('-').into() }
+}
+
+/// Makes the keys of a device that just signed in.
+pub fn new_state(server: String, email: String, id: u64, token: Vec<u8>, network: Vec<u8>, name: String) -> State {
+    State { server, email, id, token, network, key: crypto::random::<32>().to_vec(), name, offer_exit: false, exit: None }
+}
+
+/// For `status`: enough of the network key to compare two devices by eye.
+pub fn fingerprint(network: &[u8]) -> String {
+    hex::encode(&crypto::sha256(&[b"riftdoor fingerprint", network])[..4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_clean() {
+        assert_eq!(clean_name("Nikita’s MacBook Pro.local"), "nikita-s-macbook-pro");
+        assert_eq!(clean_name("日本"), "device");
+    }
+
+    #[test]
+    fn packets_that_arent_ipv4_have_no_address() {
+        assert!(ipv4(&[0x60; 40]).is_none() && ipv4(&[0x45; 19]).is_none());
+        let mut p = [0x45; 20];
+        p[12..20].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+        assert_eq!(ipv4(&p), Some((Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2))));
+    }
+
+    #[test]
+    fn tunnels_are_no_paths() {
+        assert!(!usable(&"100.100.1.1:1".parse().unwrap()) && !usable(&"10.213.0.1:1".parse().unwrap()));
+        assert!(usable(&"192.168.1.2:1".parse().unwrap()) && usable(&"100.20.1.1:1".parse().unwrap()));
+    }
+}

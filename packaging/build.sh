@@ -1,0 +1,27 @@
+#!/bin/sh
+# Builds riftdoor for each TARGET on an x86-64 Linux machine and packs DIST/riftdoor-TARGET.tar.gz with SHA256SUMS. zig is
+# the C compiler and linker for all of them. rustup, zig and cargo-zigbuild are pinned by checksum here, Rust by RUST.
+#   RUST=1.100.1 packaging/build.sh dist x86_64-unknown-linux-musl aarch64-apple-darwin
+set -eu
+dist=$1; shift
+tools=$(mktemp -d)
+trap 'rm -rf "$tools"' EXIT
+get() { curl -fsSL --retry 3 -o "$tools/$1" "$3"; echo "$2  $tools/$1" | sha256sum -c -; }
+get rustup-init dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+get zig.tar.xz 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+get zigbuild.tar.xz f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8 https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz
+export CARGO_HOME="$tools/cargo" RUSTUP_HOME="$tools/rustup" PATH="$tools/cargo/bin:$tools/zig:$PATH"
+chmod +x "$tools/rustup-init"
+"$tools/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST" $(printf -- '--target %s ' "$@")
+mkdir "$tools/zig"
+tar -xJf "$tools/zig.tar.xz" -C "$tools/zig" --strip-components 1
+tar -xJf "$tools/zigbuild.tar.xz" -C "$tools/cargo/bin" --strip-components 1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
+mkdir -p "$dist"
+for t in "$@"; do
+  # Stripped by the linker: stripping a Mac binary afterwards would break the signature Apple's chips insist on.
+  CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS="-C link-arg=-s" cargo zigbuild --locked --release --target "$t"
+  tar -czf "$dist/riftdoor-$t.tar.gz" -C "target/$t/release" riftdoor
+  ls -l "target/$t/release/riftdoor"
+done
+(cd "$dist" && sha256sum riftdoor-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+case " $* " in *" x86_64-unknown-linux-musl "*) target/x86_64-unknown-linux-musl/release/riftdoor version ;; esac

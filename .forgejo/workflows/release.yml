@@ -1,0 +1,58 @@
+# Pushing a signed tag that matches Cargo.toml (`git tag -s v0.1.0 -m v0.1.0 && git push origin v0.1.0`) builds the static
+# binary for every platform and puts it on a release here, with SHA256SUMS and its signature SHA256SUMS.sig. The tag
+# reaches the GitHub mirror too, whose own workflow (.github/workflows/release.yml) copies these files to a GitHub release,
+# where docs/install downloads them, and to the ghcr.io image. So GitHub holds no secret, and this needs no GitHub token.
+#
+# The signature is by the release key, whose public half is in docs/install. The private half is the secret
+# RELEASE_SIGNING_KEY, which the job gets only on tags, in a step of its own.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.forgejo/workflows/release.yml, packaging/**]
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  RUST: 1.100.1
+  TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-apple-darwin x86_64-apple-darwin
+jobs:
+  build:
+    if: github.event_name == 'push' || github.event.pull_request.user.login == 'backmeupplz'
+    runs-on: ${{ github.event_name == 'push' && 'ubuntu-24.04' || 'linux-fast' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: The tag matches Cargo.toml
+        if: github.event_name == 'push'
+        run: '[ "v$(sed -n "s/^version = \"\(.*\)\"$/\1/p" Cargo.toml | head -1)" = "$GITHUB_REF_NAME" ]'
+      - name: Build
+        run: packaging/build.sh dist $TARGETS
+      - name: Sign
+        if: github.event_name == 'push'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          key=$(mktemp); trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          ssh-keygen -Y sign -q -f "$key" -n riftdoor-release dist/SHA256SUMS
+          echo "release@riftdoor.com $(sed -n "s/^key='\(.*\)'$/\1/p" docs/install)" > "$key.pub"
+          ssh-keygen -Y verify -f "$key.pub" -I release@riftdoor.com -n riftdoor-release -s dist/SHA256SUMS.sig < dist/SHA256SUMS
+      - name: Release
+        if: github.event_name == 'push'
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/releases
+        run: |
+          api() { curl -fsS --retry 3 -H "Authorization: token $TOKEN" "$@"; }
+          id=$(api "$API/tags/$GITHUB_REF_NAME" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])') ||
+            id=$(api -H 'Content-Type: application/json' -d "{\"tag_name\":\"$GITHUB_REF_NAME\",\"name\":\"$GITHUB_REF_NAME\"}" "$API" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          # The signature last: the mirror's workflow waits for it.
+          for f in dist/riftdoor-* dist/SHA256SUMS dist/SHA256SUMS.sig; do
+            api -o /dev/null -F "attachment=@$f" "$API/$id/assets?name=$(basename "$f")"
+          done

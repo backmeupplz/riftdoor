@@ -1,0 +1,60 @@
+#!/bin/sh
+# Riftdoor installer: curl -fsSL https://riftdoor.com/install | sh
+# Puts the latest `riftdoor` in /usr/local/bin (or $RIFTDOOR_INSTALL_DIR). Run it again to update.
+set -eu
+
+repo=backmeupplz/riftdoor
+# The release key: SHA256SUMS must carry its signature, so replacing a release's files isn't enough to change what this
+# installs.
+key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB+dsBtwksLkxkIk8xB+54L2QUkQ8yYXLb5zE4jYMR/m'
+case "$(uname -s)/$(uname -m)" in
+  Darwin/arm64) target=aarch64-apple-darwin ;;
+  Darwin/x86_64) target=x86_64-apple-darwin ;;
+  Linux/x86_64 | Linux/amd64) target=x86_64-unknown-linux-musl ;;
+  Linux/aarch64 | Linux/arm64) target=aarch64-unknown-linux-musl ;;
+  Linux/armv7l) target=armv7-unknown-linux-musleabihf ;;
+  *)
+    echo "Riftdoor has no binary for $(uname -s) $(uname -m) yet. To build one: cargo install --git https://github.com/$repo" >&2
+    exit 1
+    ;;
+esac
+command -v ssh-keygen >/dev/null 2>&1 || {
+  echo "The installer checks the release's signature with ssh-keygen, so install OpenSSH first (openssh-client on Debian and Ubuntu, openssh on Fedora, openssh-keygen on Alpine)." >&2
+  exit 1
+}
+
+dir="${RIFTDOOR_INSTALL_DIR:-/usr/local/bin}"
+base="https://github.com/$repo/releases/latest/download"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+echo "downloading $base/riftdoor-$target.tar.gz"
+for f in "riftdoor-$target.tar.gz" SHA256SUMS SHA256SUMS.sig; do curl -fsSL -o "$tmp/$f" "$base/$f"; done
+echo "release@riftdoor.com $key" > "$tmp/signers"
+ssh-keygen -Y verify -f "$tmp/signers" -I release@riftdoor.com -n riftdoor-release -s "$tmp/SHA256SUMS.sig" < "$tmp/SHA256SUMS" >/dev/null 2>&1 || {
+  echo "The release isn't signed by the Riftdoor release key (this check needs OpenSSH 8.1 or newer), so nothing was installed." >&2
+  exit 1
+}
+if command -v sha256sum >/dev/null 2>&1; then sum="sha256sum"; else sum="shasum -a 256"; fi
+want="$(grep " riftdoor-$target.tar.gz\$" "$tmp/SHA256SUMS" | cut -d' ' -f1)"
+got="$($sum "$tmp/riftdoor-$target.tar.gz" | cut -d' ' -f1)"
+[ -n "$want" ] && [ "$want" = "$got" ] || {
+  echo "riftdoor-$target.tar.gz doesn't match the release's SHA256SUMS, so nothing was installed." >&2
+  exit 1
+}
+tar -xzf "$tmp/riftdoor-$target.tar.gz" -C "$tmp" riftdoor
+
+sudo=
+if [ "$(id -u)" != 0 ] && ! { mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; }; then
+  command -v sudo >/dev/null 2>&1 || { echo "$dir belongs to root: run this as root, or set RIFTDOOR_INSTALL_DIR." >&2; exit 1; }
+  sudo=sudo
+fi
+$sudo mkdir -p "$dir"
+# A new file, not the old one written over: a running riftdoor keeps the one it started with.
+$sudo install -m 755 "$tmp/riftdoor" "$dir/.riftdoor.new"
+$sudo mv -f "$dir/.riftdoor.new" "$dir/riftdoor"
+echo "installed $("$dir/riftdoor" version) to $dir/riftdoor"
+if [ -e /etc/systemd/system/riftdoor.service ] || [ -e /Library/LaunchDaemons/com.riftdoor.plist ]; then
+  echo "restart it with: sudo riftdoor install"
+else
+  echo "next: sudo riftdoor signup   (or: sudo riftdoor login)"
+fi
