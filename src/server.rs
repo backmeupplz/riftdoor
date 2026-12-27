@@ -221,6 +221,8 @@ impl Server {
                 _ = &mut writer => break,
             };
             match f {
+                // Nothing real is this large, and a slow device's queue is ours to hold.
+                Frame::Packet(_, body) | Frame::Signal(_, body) if body.len() > 4096 => break,
                 Frame::Packet(to, body) => self.pass(account, to, Frame::Packet(id, body)),
                 Frame::Signal(to, body) => self.pass(account, to, Frame::Signal(id, body)),
                 Frame::Msg(m) => {
