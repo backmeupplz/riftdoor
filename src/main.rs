@@ -1,12 +1,11 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use riftdoor::link::{connect, parse_server};
-use riftdoor::proto::{Code, Msg};
-use riftdoor::state::{self, State, Status};
+use riftdoor::account::{self, SignIn, ask, change, find, need_code, read_status};
+use riftdoor::proto::Msg;
+use riftdoor::state::{self, State};
 use riftdoor::{Result, crypto, node, server, tun};
 
-const CLOUD: &str = "https://cloud.riftdoor.com";
 const HELP: &str = "\
 riftdoor: a private network for all your devices
 
@@ -41,7 +40,8 @@ fn main() {
     let mut rt = if many { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
     let rt = rt.enable_all().build().expect("the async runtime starts");
     if let Err(e) = rt.block_on(run(args)) {
-        eprintln!("riftdoor: {e}");
+        let hint = if e.to_string() == account::NOT_RUNNING { ": sudo riftdoor install" } else { "" };
+        eprintln!("riftdoor: {e}{hint}");
         std::process::exit(1);
     }
 }
@@ -75,14 +75,8 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         }
         ["uninstall"] => service(false),
         ["status"] => status(&dir),
-        ["exit", "off"] => change(&dir, |s| s.exit = None),
-        ["exit", name] => {
-            let d = find(&dir, name)?;
-            if !d.exit {
-                return Err(format!("{} doesn't offer an exit: run `riftdoor offer-exit on` there first", d.name).into());
-            }
-            change(&dir, |s| s.exit = Some(d.id))
-        }
+        ["exit", "off"] => account::use_exit(&dir, None),
+        ["exit", name] => account::use_exit(&dir, Some(name)),
         ["offer-exit", on @ ("on" | "off")] => change(&dir, |s| s.offer_exit = on == "on"),
         ["name", name] => change(&dir, |s| s.name = name.into()),
         ["remove", name] => {
@@ -92,15 +86,9 @@ async fn run(mut args: Vec<String>) -> Result<()> {
             Ok(())
         }
         ["logout"] => {
-            let s = state::load(&dir)?;
-            // Signed out already, when another device removed this one.
-            if let Err(e) = ask(&s, Msg::Remove { id: s.id }).await
-                && !e.to_string().contains("removed")
-            {
-                return Err(e);
-            }
+            account::log_out(&dir).await?;
             let _ = service(false);
-            Ok(std::fs::remove_file(dir.join("state.json"))?)
+            Ok(())
         }
         ["password"] => {
             let s = state::load(&dir)?;
@@ -135,10 +123,14 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         ["delete-account"] => {
             let s = state::load(&dir)?;
             println!("This deletes {} on {} and disconnects all its devices.", s.email, s.server);
-            let auth = crypto::password_keys(&s.email, &password("Password: ")?).auth;
-            with_code(&s, |code| Msg::DeleteAccount { auth: auth.into(), code }).await?;
+            let password = password("Password: ")?;
+            if let Err(e) = account::delete(&dir, &password, None).await {
+                if !need_code(&*e) {
+                    return Err(e);
+                }
+                account::delete(&dir, &password, Some(line("Two-factor code: ")?)).await?;
+            }
             let _ = service(false);
-            std::fs::remove_file(dir.join("state.json"))?;
             println!("Deleted.");
             Ok(())
         }
@@ -167,42 +159,20 @@ async fn stopped() {
 }
 
 async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<String>, name: Option<String>) -> Result<()> {
-    if let Ok(s) = state::load(dir) {
-        return Err(format!("this device is already signed in as {}: run `riftdoor logout` first", s.email).into());
-    }
-    let server = server.unwrap_or_else(|| CLOUD.into());
-    let (tls, ..) = parse_server(&server)?;
-    if !tls && std::env::var_os("RIFTDOOR_INSECURE").is_none() {
-        return Err("the server's address must start with https:// (RIFTDOOR_INSECURE=1 allows http:// for testing)".into());
-    }
-    let email = crypto::normal_email(&match email {
+    account::check(dir, server.as_deref())?;
+    let email = match email {
         Some(e) => e.into(),
         None => line("Email: ")?,
-    });
+    };
     let password = if new { new_password()? } else { password("Password: ")? };
-    // Before asking for a server's word: a folder we can't write means the wrong user.
-    state::write(dir, "status.json", b"{}", 0o644)?;
-    let keys = crypto::password_keys(&email, &password);
-    let mut link = connect(&server, &mut Vec::new()).await?;
-    let first = if new {
-        Msg::Signup { email: email.clone(), auth: keys.auth.into(), sealed: crypto::seal(&keys.wrap, b"network", &crypto::random::<32>()) }
-    } else {
-        Msg::Login { email: email.clone(), auth: keys.auth.into(), code: None }
+    let mut how = SignIn { new, server, email, password, name: name.unwrap_or_else(hostname), code: None };
+    let name = match account::sign_in(dir, &how).await {
+        Err(e) if need_code(&*e) => {
+            how.code = Some(line("Two-factor code: ")?);
+            account::sign_in(dir, &how).await?
+        }
+        r => r?,
     };
-    link.send(first).await?;
-    let mut reply = link.next().await?;
-    if let Msg::Error { code: Code::NeedCode, .. } = reply {
-        link.send(Msg::Login { email: email.clone(), auth: keys.auth.into(), code: Some(line("Two-factor code: ")?) }).await?;
-        reply = link.next().await?;
-    }
-    let (token, id, sealed) = match reply {
-        Msg::Session { token, id, sealed } => (token, id, sealed),
-        Msg::Error { text, .. } => return Err(text.into()),
-        _ => return Err("the server gave an answer this version doesn't know".into()),
-    };
-    let network = crypto::open(&keys.wrap, b"network", &sealed).ok_or("the server sent a network key your password doesn't open")?;
-    let name = node::clean_name(&name.unwrap_or_else(hostname));
-    state::save(dir, &node::new_state(server, email, id, token, network, name.clone()))?;
     println!("Signed in as \"{name}\". Now run: sudo riftdoor install");
     if new {
         println!("Nobody can reset your password, us included: it's what unlocks your network. Keep it in a password manager.");
@@ -239,61 +209,19 @@ fn password(prompt: &str) -> Result<String> {
 
 fn new_password() -> Result<String> {
     let p = password("New password: ")?;
-    if p.chars().count() < 12 {
-        return Err("use at least 12 characters: whoever runs the server could try to guess a short one".into());
-    }
+    account::check_new_password(&p)?;
     if std::io::stdin().is_terminal() && password("Again: ")? != p {
         return Err("those two weren't the same".into());
     }
     Ok(p)
 }
 
-/// One request to the server as this device, beside the running one.
-async fn ask(s: &State, m: Msg) -> Result<()> {
-    let mut link = connect(&s.server, &mut Vec::new()).await?;
-    link.send(Msg::Hello { token: s.token.clone(), watch: true }).await?;
-    loop {
-        match link.next().await? {
-            Msg::Ready { .. } => break,
-            Msg::Error { text, .. } => return Err(text.into()),
-            _ => {}
-        }
-    }
-    link.send(m).await?;
-    match link.next().await? {
-        Msg::Error { code: Code::NeedCode, .. } => Err(NEED_CODE.into()),
-        Msg::Error { text, .. } => Err(text.into()),
-        _ => Ok(()),
-    }
-}
-
-const NEED_CODE: &str = "this account needs its two-factor code";
-
 /// `ask`, and again with a two-factor code if the account has one.
 async fn with_code(s: &State, m: impl Fn(Option<String>) -> Msg) -> Result<()> {
     match ask(s, m(None)).await {
-        Err(e) if e.to_string() == NEED_CODE => ask(s, m(Some(line("Two-factor code: ")?))).await,
+        Err(e) if need_code(&*e) => ask(s, m(Some(line("Two-factor code: ")?))).await,
         r => r,
     }
-}
-
-fn change(dir: &Path, f: impl FnOnce(&mut State)) -> Result<()> {
-    let mut s = state::load(dir)?;
-    f(&mut s);
-    state::save(dir, &s) // the running device looks every second
-}
-
-fn read_status(dir: &Path) -> Result<Status> {
-    let text = std::fs::read(dir.join("status.json")).map_err(|_| "riftdoor isn't running: sudo riftdoor install")?;
-    Ok(serde_json::from_slice(&text).map_err(|_| "riftdoor isn't running: sudo riftdoor install")?)
-}
-
-fn find(dir: &Path, name: &str) -> Result<state::Device> {
-    let name = name.trim_end_matches(".rift").to_lowercase();
-    let all = read_status(dir)?.devices;
-    all.into_iter()
-        .find(|d| d.name == name || d.ip.to_string() == name)
-        .ok_or_else(|| format!("there's no other device called {name}: see `riftdoor status`").into())
 }
 
 fn status(dir: &Path) -> Result<()> {

@@ -1,16 +1,19 @@
 //! A real server and real devices in one process. Their network interfaces are socket pairs, so no test needs root;
 //! tests/e2e.sh covers the interface, NAT and exits in containers.
 
-use std::net::{Ipv4Addr, SocketAddr};
-use std::os::fd::OwnedFd;
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use riftdoor::crypto::{self, PasswordKeys};
 use riftdoor::link::connect;
-use riftdoor::proto::{Code, Msg};
+use riftdoor::proto::{self, Code, Frame, Msg};
 use riftdoor::state::{self, State, Status};
-use riftdoor::{node, server, tun::Tun};
+use riftdoor::{dns, node, phone, server, tun::Tun};
+use serde_json::{Value, json};
 use tokio::net::UnixDatagram;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -77,7 +80,7 @@ impl Device {
         let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
         ours.set_nonblocking(true).unwrap();
         self.nic = Some(UnixDatagram::from_std(ours).unwrap());
-        let (dir, tun) = (self.dir.clone(), Tun::from_fd(OwnedFd::from(theirs), None, false).unwrap());
+        let (dir, tun) = (self.dir.clone(), Tun::from_fd(OwnedFd::from(theirs), None).unwrap());
         self.task = Some(tokio::spawn(async move {
             let _ = node::run(dir, tun, std::future::pending()).await;
         }));
@@ -248,6 +251,29 @@ async fn devices_the_server_makes_up_are_ignored() {
     assert_eq!(a.status().devices.len(), 2);
 }
 
+#[tokio::test]
+async fn a_slow_device_stays_connected() {
+    let net = Net::start(false).await;
+    let (mut links, mut ids) = (Vec::new(), Vec::new());
+    for m in [signup(vec![1; 72]), login(&keys().auth, None)] {
+        let Msg::Session { token, id, .. } = net.say(m).await else { panic!() };
+        let mut link = connect(&net.url, &mut Vec::new()).await.unwrap();
+        link.send(Msg::Hello { token, watch: false }).await.unwrap();
+        while !matches!(link.next().await.unwrap(), Msg::Ready { .. }) {}
+        links.push(link);
+        ids.push(id);
+    }
+    // Far more than its queue and the system hold, unread, and then a keepalive.
+    for _ in 0..8000 {
+        proto::write(&mut links[0].w, &Frame::Packet(ids[1], vec![4; 4000])).await.unwrap();
+    }
+    links[1].send(Msg::Ok).await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    while timeout(Duration::from_secs(1), proto::read(&mut links[1].r)).await.is_ok_and(|f| f.is_ok()) {}
+    links[1].send(Msg::Ok).await.unwrap();
+    assert_eq!(links[1].next().await.unwrap(), Msg::Ok);
+}
+
 fn refused(m: Msg) -> Code {
     match m {
         Msg::Error { code, .. } => code,
@@ -289,6 +315,238 @@ async fn accounts() {
     assert_eq!(net.ask(&me, Msg::DeleteAccount { auth: vec![5; 32], code: None }).await, Msg::Ok);
     assert_eq!(refused(net.say(login(&[5; 32], None)).await), Code::Denied);
     assert_eq!(refused(net.say(Msg::Hello { token: me.token, watch: true }).await), Code::SignedOut);
+}
+
+/// A phone's app: what it would do in Swift or Kotlin, through the same C functions.
+struct App {
+    dir: std::ffi::CString,
+    running: *mut phone::Phone,
+    seen: Box<Mutex<Seen>>,
+}
+
+/// What Riftdoor asked of the phone's system.
+#[derive(Default)]
+struct Seen {
+    settings: Vec<Value>,
+    nic: Option<std::os::unix::net::UnixDatagram>,
+    stopped: Option<String>,
+    refuse: bool,
+}
+
+unsafe fn seen<'a>(context: *mut c_void, text: *const c_char) -> (std::sync::MutexGuard<'a, Seen>, String) {
+    unsafe { ((*context.cast::<Mutex<Seen>>()).lock().unwrap(), CStr::from_ptr(text).to_str().unwrap().into()) }
+}
+
+extern "C" fn configure(context: *mut c_void, settings: *const c_char) -> c_int {
+    let (mut s, settings) = unsafe { seen(context, settings) };
+    let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    ours.set_nonblocking(true).unwrap();
+    s.settings.push(serde_json::from_str(&settings).unwrap());
+    s.nic = Some(ours);
+    if s.refuse { -1 } else { theirs.into_raw_fd() }
+}
+
+extern "C" fn stopped(context: *mut c_void, why: *const c_char) {
+    let (mut s, why) = unsafe { seen(context, why) };
+    s.stopped = Some(why);
+}
+
+impl App {
+    fn new(dir: &std::path::Path) -> App {
+        let dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        App { dir, running: std::ptr::null_mut(), seen: Box::default() }
+    }
+
+    async fn call(&self, command: Value) -> Value {
+        let (dir, command) = (self.dir.clone(), std::ffi::CString::new(command.to_string()).unwrap());
+        let call = move || unsafe {
+            let answer = phone::riftdoor_call(dir.as_ptr(), command.as_ptr());
+            let v = serde_json::from_slice(CStr::from_ptr(answer).to_bytes()).unwrap();
+            phone::riftdoor_free(answer);
+            v
+        };
+        tokio::task::spawn_blocking(call).await.unwrap()
+    }
+
+    fn start(&mut self) {
+        let context = (&raw const *self.seen).cast_mut().cast();
+        self.running = unsafe { phone::riftdoor_start(self.dir.as_ptr(), configure, stopped, context) };
+        assert!(!self.running.is_null());
+    }
+
+    fn stop(&mut self) {
+        unsafe { phone::riftdoor_stop(std::mem::replace(&mut self.running, std::ptr::null_mut())) };
+    }
+
+    /// The system's settings once they have been set `n` times, and its end of the tunnel.
+    async fn configured(&self, n: usize) -> (Value, UnixDatagram) {
+        self.until(|s| {
+            assert!(s.settings.len() <= n, "set up once too often: {:?}", s.settings);
+            (s.settings.len() == n).then(|| (s.settings[n - 1].clone(), UnixDatagram::from_std(s.nic.take().unwrap()).unwrap()))
+        })
+        .await
+    }
+
+    async fn until<T>(&self, f: impl Fn(&mut Seen) -> Option<T>) -> T {
+        for _ in 0..200 {
+            if let Some(t) = f(&mut self.seen.lock().unwrap()) {
+                return t;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never happened: {:?}", self.seen.lock().unwrap().stopped);
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A DNS question for an address (1 for IPv4, 28 for IPv6).
+fn question(name: &str, kind: u8) -> Vec<u8> {
+    let labels = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat());
+    [7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0].into_iter().chain(labels).chain([0, 0, kind, 0, 1]).collect()
+}
+
+impl Device {
+    /// Asks as a phone's system would, and gives the answer's code and last four bytes.
+    async fn look_up(&self, name: &str, kind: u8) -> (u8, Ipv4Addr) {
+        let (me, nic) = (SocketAddrV4::new(self.ip(), 4242), self.nic.as_ref().unwrap());
+        let mut buf = [0; 2048];
+        for _ in 0..10 {
+            nic.send(&dns::packet(me, dns::resolver(0), &question(name, kind))).await.unwrap();
+            let Ok(n) = timeout(Duration::from_secs(1), nic.recv(&mut buf)).await else { continue };
+            let p = &buf[..n.unwrap()];
+            assert_eq!(p[..28], dns::packet(dns::resolver(0), me, &p[28..])[..28], "from where it was asked, to who asked");
+            assert_eq!(p[28..30], [7, 7]);
+            return (p[31] & 15, <[u8; 4]>::try_from(&p[p.len() - 4..]).unwrap().into());
+        }
+        panic!("no answer about {name}");
+    }
+}
+
+/// Answers every question with one address.
+async fn resolver(ip: Ipv4Addr) -> SocketAddr {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = udp.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0; 512];
+        while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+            udp.send_to(&[&buf[..n], &ip.octets()].concat(), from).await.unwrap();
+        }
+    });
+    at
+}
+
+#[tokio::test]
+async fn a_phone() {
+    let net = Net::start(false).await;
+    // Both sign in as the app does, and one then runs as a computer.
+    let nas = App::new(&net.dir.join("nas"));
+    let mut app = App::new(&net.dir.join("phone"));
+    let sign_in = |new, name, password| json!({"do": "sign_in", "new": new, "email": EMAIL, "password": password, "name": name, "server": net.url});
+    let password = "correct horse battery";
+    assert_eq!(app.call(json!({"do": "status"})).await, json!({"ok": {"email": null, "server": null, "status": null}}));
+    assert_eq!(app.call(json!({"do": "exit", "name": "nas"})).await["code"], "signed_out");
+    assert!(app.call(sign_in(true, "x", "short")).await["error"].as_str().unwrap().contains("12 characters"));
+    assert_eq!(nas.call(sign_in(true, "NAS", password)).await, json!({"ok": "nas"}));
+    assert_eq!(app.call(sign_in(false, "x", "wrong horse battery")).await["code"], "denied");
+    assert_eq!(app.call(sign_in(false, "My phone", password)).await, json!({"ok": "my-phone"}));
+    let device = |name: &str| {
+        let dir = net.dir.join(name);
+        Device { state: state::load(&dir).unwrap(), dir, nic: None, task: None }
+    };
+    let (mut nas, mut phone) = (device("nas"), device("phone"));
+    nas.start();
+    nas.until("was up", |s| s.connected).await;
+
+    // Its system hears the address, and gives the interface.
+    app.start();
+    let (settings, nic) = app.configured(1).await;
+    phone.nic = Some(nic);
+    phone.until("was up", |s| s.connected && s.devices.len() == 1).await;
+    let dns = ["10.213.255.254", "10.213.255.253"];
+    assert_eq!(
+        settings,
+        json!({"addresses": [format!("{}/32", phone.ip())], "routes": ["10.213.0.0/16"], "dns": dns, "match_domains": ["rift"], "mtu": 1280})
+    );
+    assert_eq!(app.call(json!({"do": "status"})).await["ok"]["status"]["devices"][0]["name"], "nas");
+
+    // Until something is in use, it doesn't look at anything by itself.
+    assert_eq!(app.call(json!({"do": "name", "name": "pocket"})).await, json!({"ok": null}));
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(phone.status().name, "my-phone");
+    unsafe { phone::riftdoor_changed(app.running) };
+    phone.until("had its new name", |s| s.name == "pocket").await;
+
+    // Names: ours are answered, and others by the network's own resolver.
+    assert_eq!(phone.look_up("NAS.rift", 1).await, (0, nas.ip()));
+    assert_eq!(phone.look_up("pocket.rift", 1).await, (0, phone.ip()));
+    assert_eq!(phone.look_up("nas.rift", 28).await.0, 0);
+    assert_eq!(phone.look_up("nope.rift", 1).await.0, 3);
+    assert_eq!(phone.look_up("example.com", 1).await.0, 2, "nobody to ask yet");
+    let there = Ipv4Addr::new(192, 0, 2, 7);
+    let resolvers = std::ffi::CString::new(format!("junk! {}", resolver(there).await)).unwrap();
+    unsafe { phone::riftdoor_moved(app.running, resolvers.as_ptr()) };
+    while phone.look_up("example.com", 1).await != (0, there) {} // it may ask before the news is in
+    unsafe { phone::riftdoor_moved(app.running, c"127.0.0.1:1".as_ptr()) }; // nobody is there
+    while phone.look_up("example.com", 1).await.0 != 2 {}
+    phone.until("was back", |s| s.connected).await;
+
+    phone.reaches(&nas).await;
+    nas.reaches(&phone).await;
+
+    // Through an exit, lookups of others go to a public resolver, and nothing to the network's own.
+    nas.state.offer_exit = true;
+    nas.save();
+    phone.until("was offered an exit", |s| s.devices[0].exit).await;
+    assert_eq!(app.call(json!({"do": "exit", "name": "nas"})).await, json!({"ok": null}));
+    assert!(app.call(json!({"do": "exit", "nmae": "nas"})).await["error"].is_string());
+    unsafe { phone::riftdoor_changed(app.running) };
+    let (settings, nic) = app.configured(2).await;
+    phone.nic = Some(nic);
+    assert_eq!((&settings["routes"], &settings["match_domains"]), (&json!(["0.0.0.0/0", "::/0"]), &json!([""])));
+    assert_eq!(phone.look_up("nas.rift", 1).await, (0, nas.ip()));
+    let (me, public, q) = (SocketAddrV4::new(phone.ip(), 4242), "1.1.1.1:53".parse().unwrap(), question("example.com", 1));
+    let mut buf = [0; 2048];
+    phone.nic.as_ref().unwrap().send(&dns::packet(me, dns::resolver(1), &q)).await.unwrap();
+    let n = timeout(Duration::from_secs(5), nas.nic.as_ref().unwrap().recv(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(buf[..n], dns::packet(me, public, &q));
+    nas.nic.as_ref().unwrap().send(&dns::packet(public, me, &q)).await.unwrap();
+    let n = timeout(Duration::from_secs(5), phone.nic.as_ref().unwrap().recv(&mut buf)).await.unwrap().unwrap();
+    assert_eq!(buf[..n], dns::packet(dns::resolver(1), me, &q));
+
+    // The exit goes away: lookups wait like everything else.
+    nas.crash().await;
+    phone.until("saw it leave", |s| !s.devices[0].online).await;
+    phone.nic.as_ref().unwrap().send(&dns::packet(me, dns::resolver(0), &q)).await.unwrap();
+    assert_eq!(phone.receive(Duration::from_secs(1)).await, None);
+
+    app.stop();
+    assert_eq!((phone.status().connected, app.seen.lock().unwrap().stopped.take()), (false, None));
+    assert_eq!(app.seen.lock().unwrap().settings.len(), 2, "its system takes the tunnel down itself");
+
+    // The app hears of it when the system refuses, when another device removes the phone, and when it's signed out.
+    app.seen.lock().unwrap().refuse = true;
+    app.start();
+    assert!(app.until(|s| s.stopped.take()).await.contains("refused"));
+    app.stop();
+    app.seen.lock().unwrap().refuse = false;
+    app.start();
+    phone.until("was back", |s| s.connected).await;
+    assert_eq!(net.ask(&nas.state, Msg::Remove { id: phone.state.id }).await, Msg::Ok);
+    assert!(app.until(|s| s.stopped.take()).await.contains("removed"));
+    app.stop();
+    assert_eq!(app.call(json!({"do": "log_out"})).await, json!({"ok": null}));
+    assert_eq!(app.call(sign_in(false, "again", password)).await, json!({"ok": "again"}));
+    assert_eq!(app.call(json!({"do": "status"})).await["ok"]["status"], Value::Null, "nothing left of last time");
+    let delete = |password| json!({"do": "delete_account", "password": password});
+    assert_eq!(app.call(delete("wrong horse battery")).await["code"], "denied");
+    assert_eq!(app.call(delete(password)).await, json!({"ok": null}));
+    app.start();
+    assert!(app.until(|s| s.stopped.take()).await.contains("isn't signed in"));
 }
 
 /// Answers every ping, whatever address it was for.

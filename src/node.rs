@@ -15,12 +15,18 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::Result;
 use crate::crypto::{self, Key, Offer};
+use crate::dns::{self, Resolver};
 use crate::link::Event;
 use crate::proto::{self, Code, Frame, Msg, Record, Signal, hex};
 use crate::state::{self, Device, State, Status};
 use crate::tun::{self, Tun};
 
+/// How often there's something to see to while the network is in use, while only a command could change something, while
+/// a phone's unused tunnels wait to expire, and on a phone after that. DESIGN.md: "Nothing runs while nothing is in use".
 const TICK: Duration = Duration::from_millis(500);
+const LOOK: Duration = Duration::from_secs(1);
+const EXPIRE: Duration = Duration::from_secs(30);
+const NEVER: Duration = Duration::from_secs(86400);
 /// A peer without traffic for this long is left alone: no pings, no port kept open.
 const IDLE: Duration = Duration::from_secs(120);
 /// How often a pair in use makes a fresh post-quantum key.
@@ -95,17 +101,33 @@ struct Node {
     server_udp: Option<SocketAddr>,
     /// Our address as the server sees it, and as this machine does.
     seen: Option<SocketAddr>,
+    asked: Option<Instant>,
     local: Vec<SocketAddr>,
+    looked: Option<Instant>,
     peers: HashMap<u64, Peer>,
     by_index: HashMap<u32, u64>,
     next_index: u32,
     kick: Arc<Notify>,
-    /// A new login took this device's place.
-    replaced: bool,
+    resolver: Resolver,
+    /// For what finishes later: a phone's lookups.
+    events: mpsc::Sender<Event>,
+    /// Why this run is over, once it is.
+    end: Option<String>,
     dirty: bool,
     last_status: Status,
-    ticks: u64,
+    wrote: Option<Instant>,
+    read: Option<Instant>,
     last_tick: Instant,
+    /// When the server last said anything, by the clock that doesn't stop while the machine sleeps.
+    heard: SystemTime,
+}
+
+/// What a phone's app and system tell us, where a computer is looked at every second.
+pub enum News {
+    /// A command has written `state.json`.
+    Changed,
+    /// Another network, or awake again. The network's own resolvers, if the system leaves all its lookups to us.
+    Moved(Vec<SocketAddr>),
 }
 
 fn older(t: Option<Instant>, d: Duration) -> bool {
@@ -114,16 +136,21 @@ fn older(t: Option<Instant>, d: Duration) -> bool {
 
 /// Runs this device until `stop`, or until it is signed out.
 pub async fn run(dir: PathBuf, tun: Tun, stop: impl Future<Output = ()>) -> Result<()> {
-    let state = state::load(&dir)?;
+    run_phone(dir, tun, mpsc::unbounded_channel().1, stop).await
+}
+
+/// `run`, with a system that says what happens instead of having to be asked.
+pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver<News>, stop: impl Future<Output = ()>) -> Result<()> {
+    let (changed, state) = (modified(&dir), state::load(&dir)?); // in this order, so a change in between is seen later
     let (link, frames) = mpsc::channel(1024);
     let (events_in, mut events) = mpsc::channel(1024);
     let kick = Arc::new(Notify::new());
-    let keeper = tokio::spawn(crate::link::keep(state.server.clone(), state.token.clone(), frames, events_in, kick.clone()));
+    let keeper = tokio::spawn(crate::link::keep(state.server.clone(), state.token.clone(), frames, events_in.clone(), kick.clone()));
     let (udp, v6) = udp_socket()?;
     let network: Key = state.network[..].try_into()?;
     let key = StaticSecret::from(<Key>::try_from(&state.key[..])?);
     let mut node = Node {
-        changed: modified(&dir),
+        changed,
         dir,
         tun,
         out: Out { udp, v6, link },
@@ -137,23 +164,35 @@ pub async fn run(dir: PathBuf, tun: Tun, stop: impl Future<Output = ()>) -> Resu
         note: "connecting".into(),
         server_udp: None,
         seen: None,
+        asked: None,
         local: Vec::new(),
+        looked: None,
         peers: HashMap::new(),
         by_index: HashMap::new(),
         next_index: 1,
         kick,
-        replaced: false,
+        resolver: Resolver::default(),
+        events: events_in,
+        end: None,
         dirty: true,
         last_status: Status::default(),
-        ticks: 0,
+        wrote: None,
+        read: None,
         last_tick: Instant::now(),
+        heard: SystemTime::now(),
         state,
     };
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    node.on_tick();
+    let tick = tokio::time::sleep(TICK);
+    tokio::pin!(tick);
     let (mut a, mut b) = (vec![0; 65536], vec![0; 65536]);
     tokio::pin!(stop);
     let result: Result<()> = loop {
+        // What just happened may have ended a rest early.
+        let due = (node.last_tick + node.rest()).into();
+        if tick.deadline() != due {
+            tick.as_mut().reset(due);
+        }
         tokio::select! {
             r = node.tun.recv(&mut a) => {
                 let mut n = match r { Ok(n) => n, Err(e) => break Err(format!("the network interface failed: {e}").into()) };
@@ -172,10 +211,11 @@ pub async fn run(dir: PathBuf, tun: Tun, stop: impl Future<Output = ()>) -> Resu
                 }
             }
             Some(e) = events.recv() => node.on_event(e),
-            _ = tick.tick() => {
+            Some(n) = news.recv() => node.on_news(n),
+            _ = &mut tick => {
                 node.on_tick();
-                if node.replaced {
-                    break Err("this device signed in again, so starting over".into()); // the service manager restarts us
+                if let Some(why) = node.end.take() {
+                    break Err(why.into());
                 }
             }
             _ = &mut stop => break Ok(()),
@@ -234,21 +274,27 @@ impl Out {
 
 impl Node {
     fn on_event(&mut self, e: Event) {
+        if matches!(e, Event::Up(_) | Event::Frame(_)) {
+            self.heard = SystemTime::now();
+        }
         match e {
             Event::Up(server) => {
                 self.server_udp = Some(server);
-                self.peers.values_mut().for_each(|p| p.listed = false);
+                // What was asked on the last connection may have been lost with it.
+                self.peers.values_mut().for_each(|p| (p.listed, p.asked) = (false, None));
             }
             Event::Down(why) => {
                 self.connected = false;
                 self.note = why;
             }
+            // Its app takes it from here.
+            Event::SignedOut(why) if self.tun.is_phone() => self.end = Some(why),
             // Stays up, off the network, until someone signs this device in again.
             Event::SignedOut(why) => {
                 self.connected = false;
                 self.note = why;
                 self.state.exit = None;
-                self.tun.use_exit(false);
+                self.route();
                 self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.forget(id));
             }
             Event::Frame(Frame::Packet(_, data)) => self.on_wg(&data),
@@ -260,7 +306,20 @@ impl Node {
                     self.on_signal(from, s);
                 }
             }
+            Event::Frame(Frame::Msg(Msg::Ok)) => return, // a keepalive, mostly
             Event::Frame(Frame::Msg(m)) => self.on_msg(m),
+            Event::Answer(packet) => return self.tun.send(&packet),
+        }
+        self.dirty = true;
+    }
+
+    fn on_news(&mut self, n: News) {
+        match n {
+            News::Changed => self.reload(),
+            News::Moved(resolvers) => {
+                self.resolver.upstream = resolvers;
+                self.look(true);
+            }
         }
         self.dirty = true;
     }
@@ -332,14 +391,13 @@ impl Node {
     /// Tells the server, and through it the others, who we are, at the first free address if we have none yet.
     fn put(&mut self) {
         let taken: std::collections::HashSet<u16> = self.peers.values().map(|p| p.slot).collect();
-        let Some(slot) = self.slot.or_else(|| (1..u16::MAX).find(|s| !taken.contains(s))) else {
+        let Some(slot) = self.slot.or_else(|| (1..dns::SLOTS[1]).find(|s| !taken.contains(s))) else {
             self.note = "this network has no free address left".into();
             return;
         };
         self.slot = Some(slot);
         if let Err(e) = self.tun.set_address(tun::ip(slot)) {
-            self.note = e.to_string();
-            eprintln!("{e}");
+            self.tun_failed(&e.to_string());
         }
         if let Err(e) = self.tun.offer_exit(self.state.offer_exit) {
             self.note = format!("can't be an exit: {e}");
@@ -364,14 +422,64 @@ impl Node {
     // ---- Packets ----
 
     fn on_tun(&mut self, packet: &[u8]) {
+        if self.tun.is_phone()
+            && let Some(q) = dns::query(packet)
+        {
+            return self.on_query(&q);
+        }
+        self.send(packet);
+    }
+
+    /// A phone's question. Names of devices are answered here, and the others where they would be without us, or
+    /// through the exit once one is in use.
+    fn on_query(&mut self, q: &dns::Query) {
+        let find = |name: &str| {
+            let (id, _) = self.names().into_iter().find(|(_, n)| n == name)?;
+            Some(tun::ip(self.peers.get(&id).map(|p| p.slot).or(self.slot)?))
+        };
+        let answer = match dns::answer(q.body, find) {
+            None => return,
+            Some(dns::Answer::Here(a)) => a,
+            Some(dns::Answer::Elsewhere(_)) if self.tun.using_exit() => {
+                let packet = self.resolver.through_exit(q);
+                return self.send(&packet);
+            }
+            Some(dns::Answer::Elsewhere(failure)) => match (&self.resolver.upstream[..], self.resolver.free.clone().try_acquire_owned()) {
+                ([], _) => failure,
+                (_, Err(_)) => return, // it will ask again
+                (all, Ok(free)) => {
+                    let (to, events) = (all[q.to % all.len()], self.events.clone());
+                    let (asker, from, body) = (q.from, dns::resolver(q.to), q.body.to_vec());
+                    tokio::spawn(async move {
+                        let _free = free;
+                        let a = match dns::ask(to, &body).await {
+                            Ok(a) => a,
+                            // The system has waited as long, and would take a late no for the answer to its next try.
+                            Err(e) if e.is::<tokio::time::error::Elapsed>() => return,
+                            Err(_) => failure,
+                        };
+                        let _ = events.send(Event::Answer(dns::packet(from, asker, &a))).await;
+                    });
+                    return;
+                }
+            },
+        };
+        self.tun.send(&dns::packet(dns::resolver(q.to), q.from, &answer));
+    }
+
+    fn send(&mut self, packet: &[u8]) {
         let Some((_, dst)) = ipv4(packet) else { return };
         let id = match tun::slot(dst) {
             Some(slot) => self.peers.values().find(|p| p.slot == slot).map(|p| p.id),
             None => self.exit(),
         };
-        let Some(p) = id.and_then(|id| self.peers.get_mut(&id)) else { return };
-        let id = p.id;
-        if older(p.last_use, IDLE) {
+        let Some(id) = id else { return };
+        let rested = self.peers.get(&id).is_some_and(|p| older(p.last_use, IDLE));
+        if rested {
+            self.tend(id); // or this may go out with a key that expired while nothing ticked
+        }
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        if rested {
             p.path = Path { candidates: std::mem::take(&mut p.path.candidates), since: Some(Instant::now()), ..Path::default() };
         }
         p.last_use = Some(Instant::now());
@@ -434,6 +542,9 @@ impl Node {
             Ok(Packet::PacketData(p)) => self.whose(p.receiver_idx, true),
             Err(_) => return,
         };
+        if data[0] != 4 {
+            self.tend(id); // a tunnel only knows the time from its last tick, and would date the new key by that
+        }
         let me = self.slot.map(tun::ip);
         let (exit, offering) = (self.exit() == Some(id), self.state.offer_exit);
         let Some(p) = self.peers.get_mut(&id) else { return };
@@ -453,7 +564,10 @@ impl Node {
                     let to_me = Some(dst) == me && (from_it || (exit && tun::slot(src).is_none()));
                     let through_me = offering && from_it && tun::slot(dst).is_none();
                     if to_me || through_me {
-                        self.tun.send(packet);
+                        match self.resolver.from_exit(packet) {
+                            Some(answer) => self.tun.send(&answer),
+                            None => self.tun.send(packet),
+                        }
                         p.received += packet.len() as u64;
                         if older(p.last_use, IDLE) {
                             p.path.since = Some(Instant::now());
@@ -564,7 +678,8 @@ impl Node {
 
     // ---- Direct paths ----
 
-    fn ask_address(&self) {
+    fn ask_address(&mut self) {
+        self.asked = Some(Instant::now());
         if let Some(server) = self.server_udp {
             let mut q = [0; 64];
             q[0] = proto::WHOAMI;
@@ -643,41 +758,68 @@ impl Node {
 
     // ---- Upkeep ----
 
+    /// Whether anything goes to or from the other devices.
+    fn in_use(&self) -> bool {
+        self.peers.values().any(|p| !older(p.last_use, IDLE))
+    }
+
+    /// How long after a tick the next one is due.
+    fn rest(&self) -> Duration {
+        if self.dirty || self.in_use() || self.peers.values().any(|p| p.next.is_some()) {
+            TICK
+        } else if !self.tun.is_phone() {
+            LOOK
+        } else if self.peers.values().any(|p| p.cur.is_some()) {
+            EXPIRE
+        } else {
+            NEVER
+        }
+    }
+
     fn on_tick(&mut self) {
-        self.ticks += 1;
-        // Asleep until now: the server's connection is dead, whatever it says.
-        if self.last_tick.elapsed() > Duration::from_secs(15) {
-            self.kick.notify_one();
-        }
         self.last_tick = Instant::now();
-        if self.ticks % 10 == 1 {
-            let local = self.local_addresses();
-            if local != self.local {
-                // Another network: every path starts over, and the server's connection with them.
-                if !self.local.is_empty() {
-                    self.kick.notify_one();
-                    self.peers.values_mut().for_each(|p| p.path.direct = None);
-                }
-                tun::bypass(&(&self.out.udp).into(), self.out.v6);
-                self.local = local;
-                self.ask_address();
-                self.tell_all();
-            }
+        // Asleep until now: the server has hung up on us, whatever our end of the connection says.
+        let slept = self.connected && self.heard.elapsed().is_ok_and(|t| t > crate::server::SILENCE);
+        if slept || older(self.looked, Duration::from_secs(5)) {
+            self.look(slept);
         }
-        if self.ticks.is_multiple_of(40) {
+        if self.in_use() && older(self.asked, Duration::from_secs(20)) {
             self.ask_address(); // keeps the port open in our NAT too
         }
-        if self.ticks.is_multiple_of(2) {
+        if !self.tun.is_phone() && older(self.read, LOOK) {
+            self.read = Some(Instant::now());
             self.reload();
         }
+        self.route();
         self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.tend(id));
-        if self.dirty || self.ticks.is_multiple_of(6) {
-            self.dirty = false;
+        if self.dirty || older(self.wrote, Duration::from_secs(3)) {
+            (self.dirty, self.wrote) = (false, Some(Instant::now()));
             let names = self.names();
             let list: Vec<_> = names.iter().map(|(id, n)| (self.peers.get(id).map(|p| p.slot).or(self.slot), n)).collect();
             self.tun.set_names(&list.into_iter().filter_map(|(s, n)| Some((tun::ip(s?), n.clone()))).collect::<Vec<_>>());
             self.write_status();
         }
+    }
+
+    /// Sees whether this is another network, or knows that it is. Every path starts over then, and the server's
+    /// connection with them.
+    fn look(&mut self, mut moved: bool) {
+        let (first, local) = (self.looked.replace(Instant::now()).is_none(), self.local_addresses());
+        moved |= local != self.local;
+        if !moved {
+            return;
+        }
+        if !first {
+            if std::mem::take(&mut self.connected) {
+                self.note = "the network changed".into();
+            }
+            self.kick.notify_one();
+            self.peers.values_mut().for_each(|p| p.path.direct = None);
+        }
+        tun::bypass(&(&self.out.udp).into(), self.out.v6);
+        self.local = local;
+        self.ask_address();
+        self.tell_all();
     }
 
     fn tend(&mut self, id: u64) {
@@ -699,6 +841,7 @@ impl Node {
         }
         p.path.pings.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(10));
         if older(p.last_use, IDLE) {
+            self.dirty |= p.last_use.take().is_some(); // its path is no longer worth showing
             p.waiting.clear();
             p.path.direct = None;
             return;
@@ -751,16 +894,33 @@ impl Node {
                     }
                     self.dirty = true;
                 }
-                Ok(_) => self.replaced = true,
+                Ok(_) => self.end = Some("this device signed in again, so starting over".into()), // the service manager restarts us
                 Err(e) => self.note = e.to_string(),
             }
         }
+    }
+
+    fn tun_failed(&mut self, why: &str) {
+        eprintln!("{why}");
+        (self.note, self.dirty) = (why.into(), true);
+        // A phone's system took its permission back, or gave the tunnel to another app. Its app has to ask again.
+        if self.tun.is_phone() {
+            self.end = Some(why.into());
+        }
+    }
+
+    /// Turns the way through the exit on or off, once there is a reason to.
+    fn route(&mut self) {
         // Once on, it stays on while the exit or the server is away: traffic waits rather than going out in the open.
         let want = self.state.exit.is_some() && (self.exit().is_some() || self.tun.using_exit());
         if want != self.tun.using_exit() {
-            self.tun.use_exit(want);
+            if let Err(e) = self.tun.use_exit(want) {
+                return self.tun_failed(&e.to_string());
+            }
             tun::bypass(&(&self.out.udp).into(), self.out.v6);
-            self.kick.notify_one(); // the server's connection too
+            if !self.tun.is_phone() {
+                self.kick.notify_one(); // the server's connection too, which a phone's system keeps outside anyway
+            }
         }
     }
 

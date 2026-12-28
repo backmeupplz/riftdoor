@@ -2,7 +2,7 @@
 name: End to end
 on:
   push:
-    paths: [src/**, tests/**, Cargo.*, .github/workflows/e2e.yml]
+    paths: [src/**, tests/**, include/**, packaging/phone.sh, Cargo.*, .github/workflows/e2e.yml]
 permissions:
   contents: read
 concurrency:
@@ -22,6 +22,15 @@ jobs:
           rustup update stable --no-self-update && rustup target add x86_64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl
       - run: tests/e2e.sh target/x86_64-unknown-linux-musl/release/riftdoor
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: rustup update stable --no-self-update && ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" packaging/phone.sh android dist
   interface:
     strategy:
       fail-fast: false

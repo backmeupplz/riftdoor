@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::Result;
 use crate::proto::{self, Code, Frame, Msg};
@@ -107,7 +107,12 @@ pub enum Event {
     Down(String),
     Frame(Frame),
     SignedOut(String),
+    /// Not from the server: the packet that answers a phone's DNS question.
+    Answer(Vec<u8>),
 }
+
+/// Each one wakes a phone's radio, but a proxy such as nginx hangs up after a silent minute.
+const KEEPALIVE: Duration = Duration::from_secs(45);
 
 /// Keeps the connection up for as long as the device runs. `kick` asks for a new one (the network changed).
 pub async fn keep(
@@ -119,11 +124,28 @@ pub async fn keep(
 ) {
     let (mut known, mut wait) = (Vec::new(), 1);
     loop {
-        let started = std::time::Instant::now();
-        let why = match connect(&server, &mut known).await {
-            Ok(link) => match talk(link, &token, &mut out, &events, &kick).await {
-                Ok(()) => return, // the device stopped listening, or was removed
-                Err(e) => e.to_string(),
+        let started = Instant::now();
+        let link = tokio::select! {
+            l = connect(&server, &mut known) => l,
+            _ = kick.notified() => {
+                wait = 1;
+                continue; // started on a network that is gone
+            }
+        };
+        let why = match link {
+            Ok(link) => tokio::select! {
+                r = talk(link, &token, &mut out, &events) => match r {
+                    Ok(()) => return, // the device stopped listening, or was removed
+                    Err(e) => e.to_string(),
+                },
+                // Not the server's fault, so no wait: a phone changes networks many times an hour.
+                _ = kick.notified() => {
+                    wait = 1;
+                    if events.send(Event::Down("the network changed".into())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
             },
             Err(e) => e.to_string(),
         };
@@ -142,7 +164,7 @@ pub async fn keep(
     }
 }
 
-async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events: &mpsc::Sender<Event>, kick: &tokio::sync::Notify) -> Result<()> {
+async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events: &mpsc::Sender<Event>) -> Result<()> {
     let Link { mut r, mut w, addr } = link;
     while out.try_recv().is_ok() {} // meant for the last connection
     proto::write(&mut w, &Frame::Msg(Msg::Hello { token: token.to_vec(), watch: false })).await?;
@@ -151,7 +173,7 @@ async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events:
     }
     let read = async {
         loop {
-            // The server answers a keepalive every 25 seconds.
+            // The server answers every keepalive.
             let f = timeout(Duration::from_secs(60), proto::read(&mut r)).await.map_err(|_| "the server went quiet")??;
             if let Frame::Msg(Msg::Error { code: Code::SignedOut, text }) = f {
                 let _ = events.send(Event::SignedOut(text)).await;
@@ -163,21 +185,83 @@ async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events:
         }
     };
     let write = async {
+        let mut due = Instant::now() + KEEPALIVE;
         loop {
-            let f = match timeout(Duration::from_secs(25), out.recv()).await {
-                Ok(Some(f)) => f,
-                Ok(None) => return Ok(()),
-                Err(_) => Frame::Msg(Msg::Ok),
+            // On time however much else is sent, since the server answers nothing else.
+            let f = if due <= Instant::now() {
+                due = Instant::now() + KEEPALIVE;
+                Frame::Msg(Msg::Ok)
+            } else {
+                match timeout_at(due, out.recv()).await {
+                    Ok(Some(f)) => f,
+                    Ok(None) => return Ok(()),
+                    Err(_) => continue,
+                }
             };
             timeout(Duration::from_secs(20), proto::write(&mut w, &f)).await.map_err(|_| "the server stopped reading")??;
         }
     };
-    tokio::select! { r = read => r, r = write => r, _ = kick.notified() => Err("the network changed".into()) }
+    tokio::select! { r = read => r, r = write => r }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_server;
+    use super::*;
+
+    /// A connection that only carries traffic one way must not look dead, to us or to the server.
+    #[tokio::test(start_paused = true)]
+    async fn keepalives_are_on_time_while_busy() {
+        let ((ours, theirs), (tx, mut out)) = (tokio::io::duplex(1 << 20), mpsc::channel(1));
+        let (r, w) = tokio::io::split(ours);
+        let link = Link { r: Box::new(r), w: Box::new(w), addr: "127.0.0.1:1".parse().unwrap() };
+        let (events, mut heard) = mpsc::channel(64);
+        let device = talk(link, &[], &mut out, &events);
+        let busy = async {
+            while tx.send(Frame::Packet(1, vec![4])).await.is_ok() {
+                sleep(Duration::from_secs(20)).await;
+            }
+        };
+        // Answers keepalives and nothing else, as the server does.
+        let server = async {
+            let (mut r, mut w) = tokio::io::split(theirs);
+            while let Ok(f) = proto::read(&mut r).await {
+                if f == Frame::Msg(Msg::Ok) {
+                    proto::write(&mut w, &f).await.unwrap();
+                }
+            }
+        };
+        let hour = sleep(Duration::from_secs(3600));
+        tokio::select! {
+            r = device => panic!("hung up: {r:?}"),
+            _ = async { tokio::join!(busy, server, async { while heard.recv().await.is_some() {} }) } => unreachable!(),
+            _ = hour => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_network_reconnects_at_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let ((_out, frames), (events, mut heard)) = (mpsc::channel(1), mpsc::channel(64));
+        let kick = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(keep(url, Vec::new(), frames, events, kick.clone()));
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut c, _)) = listener.accept().await {
+                c.write_all(b"HTTP/1.1 101 Yes\r\n\r\n").await.unwrap();
+                open.push(c);
+            }
+        });
+        assert!(matches!(heard.recv().await, Some(Event::Up(_))));
+        let changes = async {
+            for _ in 0..6 {
+                kick.notify_one();
+                assert!(matches!(heard.recv().await, Some(Event::Down(_))));
+                assert!(matches!(heard.recv().await, Some(Event::Up(_))));
+            }
+        };
+        timeout(Duration::from_secs(3), changes).await.expect("no waiting in between");
+    }
 
     #[test]
     fn server_addresses() {

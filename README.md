@@ -28,7 +28,8 @@ ssh me@nas.rift
 |---|---|
 | Linux (x86-64, ARM64, ARMv7) | Works, and every push tests it end to end: two NATs, the relay, an exit, and leaks |
 | macOS (Apple silicon, Intel) | Command line only. Every push tests the interface, names and an exit; being an exit for others is untested |
-| Windows, Android, iPhone and iPad | Not yet |
+| Android, iPhone and iPad | No apps yet. The library for them is there ([include/riftdoor.h](include/riftdoor.h)). Every push tests it on computers, builds it for Android and checks that it compiles for iOS |
+| Windows | Not yet |
 
 It also has no access rules between your devices, no subnet routing, no HTTPS certificates for names, and no IPv6 inside the network. Nobody outside the project has audited it.
 
@@ -53,6 +54,6 @@ The first account to sign up is the only one, unless you change that:
 
 ## Work on it
 
-`cargo test` runs a real server and real devices in one process, without root. `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
+`cargo test` runs a real server and real devices in one process, without root. `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs. `packaging/phone.sh` builds the library for phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
 
 Questions and feedback: support@borodutch.com. The license is MIT.

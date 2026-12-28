@@ -1,6 +1,9 @@
+pub mod account;
 pub mod crypto;
+pub mod dns;
 pub mod link;
 pub mod node;
+pub mod phone;
 pub mod proto;
 pub mod server;
 pub mod state;

@@ -31,8 +31,8 @@ CREATE TABLE IF NOT EXISTS devices (
 ";
 /// Frames waiting for a slow device; past this, relayed packets are dropped, as any full link does.
 const QUEUE: usize = 512;
-/// A connection that stays silent this long is gone. Devices say something every 25 seconds.
-const SILENCE: Duration = Duration::from_secs(75);
+/// A connection that stays silent this long is gone. Devices say something every 45 seconds.
+pub const SILENCE: Duration = Duration::from_secs(75);
 
 pub struct Config {
     pub db: String,
@@ -226,8 +226,10 @@ impl Server {
                 Frame::Packet(to, body) => self.pass(account, to, Frame::Packet(id, body)),
                 Frame::Signal(to, body) => self.pass(account, to, Frame::Signal(id, body)),
                 Frame::Msg(m) => {
+                    let keepalive = m == Msg::Ok;
                     let reply = self.request(account, id, m).unwrap_or_else(|e| Msg::Error { code: e.0, text: e.1.into() });
-                    if replies.upgrade().is_none_or(|tx| tx.try_send(Frame::Msg(reply)).is_err()) {
+                    // A device busy with a full queue of packets can do without the answer to a keepalive.
+                    if replies.upgrade().is_none_or(|tx| tx.try_send(Frame::Msg(reply)).is_err() && !keepalive) {
                         break;
                     }
                 }

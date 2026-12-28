@@ -97,6 +97,8 @@ pub fn write(dir: &Path, name: &str, body: &[u8], mode: u32) -> Result<()> {
     let _ = mode;
     let mut f = o.open(&tmp).map_err(|e| format!("{}: {e} (run this as root)", tmp.display()))?;
     f.write_all(body)?;
-    f.sync_all()?;
+    if name != "status.json" {
+        f.sync_all()?; // the status is soon old anyway, and written while a phone is in someone's pocket
+    }
     Ok(std::fs::rename(&tmp, dir.join(name))?)
 }
