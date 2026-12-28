@@ -71,6 +71,9 @@ pub fn memory(dir: &Path) -> Memory {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub connected: bool,
+    /// The server no longer knows this device: it was removed, or the account was deleted.
+    #[serde(default)]
+    pub signed_out: bool,
     pub name: String,
     pub ip: Option<std::net::Ipv4Addr>,
     pub note: String,

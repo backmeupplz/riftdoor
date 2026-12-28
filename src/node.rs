@@ -996,9 +996,9 @@ impl Node {
         // A phone's app takes it from here, but not while that would let traffic out.
         if self.tun.is_phone()
             && self.state.exit.is_none()
-            && let Some(why) = self.signed_out.take()
+            && let Some(why) = &self.signed_out
         {
-            self.end = Some(why);
+            self.end = Some(why.clone());
         }
         // Another program may have undone it: a network manager, a firewall, another VPN.
         if !self.tun.is_phone() && !self.checking && older(self.last_check, Duration::from_secs(5)) {
@@ -1245,6 +1245,7 @@ impl Node {
         devices.sort_by_key(|d| d.ip);
         let status = Status {
             connected: self.connected,
+            signed_out: self.signed_out.is_some(),
             name: names[&self.state.id].clone(),
             ip: self.memory.slot.map(tun::ip),
             note: self.note.clone(),

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the library for phone apps (include/riftdoor.h) with the Rust that is installed.
-#   packaging/phone.sh ios DIST       DIST/Riftdoor.xcframework, for iPhones, iPads, their simulators and Macs. Needs Xcode.
+#   packaging/phone.sh ios DIST       DIST/Riftdoor.xcframework, for iPhones, iPads, their simulators and Macs. Needs Xcode
+#                                     and rustup's Rust.
 #   packaging/phone.sh android        android/build/jniLibs/ABI/libriftdoor.so, with android/src/main/jni in it. Needs the
 #                                     NDK, in ANDROID_NDK_HOME.
 set -eu
@@ -12,15 +13,19 @@ build() { # crate type, target
 case $1 in
 ios)
   dist=$2
-  export IPHONEOS_DEPLOYMENT_TARGET=17.0 MACOSX_DEPLOYMENT_TARGET=14.0
+  export IPHONEOS_DEPLOYMENT_TARGET=17.0 MACOSX_DEPLOYMENT_TARGET=15.0 # as in apple/Riftdoor.xcodeproj
   headers=$dist/include
   mkdir -p "$headers" && cp include/riftdoor.h "$headers"
   echo 'module CRiftdoor { header "riftdoor.h" export * }' >"$headers/module.modulemap"
   set --
-  for t in aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin; do
+  for t in aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin x86_64-apple-darwin; do
     build staticlib $t
-    set -- "$@" -library "target/$t/release/libriftdoor.a" -headers "$headers"
+    [ $t = x86_64-apple-darwin ] || set -- "$@" -library "$dist/$t/libriftdoor.a" -headers "$headers"
+    mkdir -p "$dist/$t" && cp "target/$t/release/libriftdoor.a" "$dist/$t/"
   done
+  # One library for both kinds of Mac.
+  lipo -create "$dist"/*-apple-darwin/libriftdoor.a -output "$dist/libriftdoor.a"
+  mv "$dist/libriftdoor.a" "$dist/aarch64-apple-darwin/"
   rm -rf "$dist/Riftdoor.xcframework"
   xcodebuild -create-xcframework "$@" -output "$dist/Riftdoor.xcframework"
   ;;

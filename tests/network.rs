@@ -896,7 +896,7 @@ async fn a_phone() {
     let told = riftdoor::account::change_key(&nas.dir, password, remove, None, false).await.unwrap();
     assert!(told.contains("no other device"), "{told}");
     // Not while an exit is chosen, though: without the tunnel its traffic would go out in the open.
-    phone.until("was signed out", |s| s.note.contains("removed") && s.exit_problem.contains("blocked")).await;
+    phone.until("was signed out", |s| s.signed_out && s.note.contains("removed") && s.exit_problem.contains("blocked")).await;
     sleep(Duration::from_secs(1)).await;
     assert_eq!(app.seen.lock().unwrap().stopped, None);
     assert_eq!(app.call(json!({"do": "exit", "name": null})).await, json!({"ok": null}));
@@ -1081,6 +1081,46 @@ async fn a_closed_server_sends_no_mail() {
     let Msg::Error { text, .. } = net.say(signup(vec![1; 72])).await else { panic!() };
     assert!(text.contains("isn't taking new accounts"), "{text}");
     assert!(timeout(Duration::from_millis(200), smtp.accept()).await.is_err());
+}
+
+/// For the phone apps' own tests to run against (apple/test.sh): a server that anyone may sign up to, and an account that
+/// takes a two-factor code, with nas, which is an exit and answers for the whole internet, laptop, and pi, which is offline.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "runs until it's killed"]
+async fn a_network_for_apps() {
+    let smtp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mail = Mail::parse(&format!("smtp://{}", smtp.local_addr().unwrap()), "door@example.com").unwrap();
+    let (net, password) = (Net::start_with(true, Some(mail)).await, "correct horse battery");
+    let mailed = |(_, text): (String, String)| text.split("Your Riftdoor code is ").nth(1).unwrap().split("\r\n").next().unwrap().to_string();
+    let mut devices = Vec::new();
+    for name in ["nas", "laptop", "pi"] {
+        let app = App::new(&net.dir.join(name));
+        let mut sign_in = json!({"do": "sign_in", "new": name == "nas", "email": EMAIL, "password": password, "name": name, "server": net.url});
+        if name == "nas" {
+            let (reply, mail) = tokio::join!(app.call(sign_in.clone()), take_mail(&smtp));
+            assert_eq!(reply["code"], "confirm");
+            sign_in["code"] = mailed(mail).into();
+        }
+        assert_eq!(app.call(sign_in).await, json!({"ok": name}));
+        let dir = net.dir.join(name);
+        let mut d = Device { state: state::load(&dir).unwrap(), dir, nic: None, task: None };
+        d.state.offer_exit = name == "nas";
+        d.save();
+        d.start();
+        d.until("was up", |s| s.connected).await;
+        devices.push(d);
+    }
+    tokio::spawn(answer_pings(devices[0].nic.take().unwrap()));
+    devices[2].crash().await;
+    let (me, secret) = (&devices[0].state, b"12345678901234567890".to_vec());
+    let step = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs() / 30;
+    let (auth, code) = (crypto::password_keys("127.0.0.1", EMAIL, password).auth.into(), crypto::totp(&secret, step - 1));
+    assert_eq!(net.ask(me, Msg::TwoFactor { auth, secret, code }).await, Msg::Ok);
+    println!("ready: {}", net.url);
+    loop {
+        println!("code: {}", mailed(take_mail(&smtp).await));
+    }
 }
 
 /// Answers every ping, whatever address it was for.

@@ -46,7 +46,7 @@
     <div class="command"><code id="install">curl -fsSL https://riftdoor.com/install | sh</code><button type="button" data-copy="install">Copy</button></div>
     <p class="small">That's for Linux and Macs. On Windows, in a terminal opened as administrator:</p>
     <div class="command"><code id="install-windows">irm https://riftdoor.com/install.ps1 | iex</code><button type="button" data-copy="install-windows">Copy</button></div>
-    <p class="small">It's also in <a href="https://github.com/backmeupplz/riftdoor#packages">Homebrew, apt, dnf, the AUR, Nix and Scoop</a>. Computers use it from the command line. <a href="https://github.com/backmeupplz/riftdoor/releases/latest">Android</a> phones, tablets and foldables have an app, and one for iPhone and iPad is being built on the same core.</p>
+    <p class="small">It's also in <a href="https://github.com/backmeupplz/riftdoor#packages">Homebrew, apt, dnf, the AUR, Nix and Scoop</a>. Computers use it from the command line. <a href="https://github.com/backmeupplz/riftdoor/releases/latest">Android</a> phones, tablets and foldables have an app, and one for iPhone, iPad and the Mac's menu bar is on its way to the App Store.</p>
   </div>
   <button type="button" id="door" aria-pressed="true" aria-label="A door in space. Press to close or open it.">
     <svg viewBox="0 0 440 560" aria-hidden="true">
@@ -115,12 +115,12 @@
 
 <section class="honest">
   <h2>What it doesn't do yet</h2>
-  <p>Riftdoor is new. It has no app for iPhone and iPad yet, a Windows computer can use an exit but not be one, and there are no rules about which of your devices may reach which, no subnet routing and no IPv6 inside the network. Passkeys work, but only with password managers and security keys new enough to unlock an encryption key. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
+  <p>Riftdoor is new. The app for iPhone, iPad and Mac is still on its way to the App Store. A Windows computer can use an exit but not be one, and there are no rules about which of your devices may reach which, no subnet routing and no IPv6 inside the network. Passkeys work, but only with password managers and security keys new enough to unlock an encryption key. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
 </section>
 
 <section id="privacy">
   <h2>What Riftdoor Cloud knows about you</h2>
-  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), a second hash and sealed key for each passkey you add, and for each device a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with. When you sign up, Mailgun delivers a mail with a code that shows the address is yours. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code>, or “Delete account” in the Android app, deletes everything on the server at once, and backups of it expire later.</p>
+  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), a second hash and sealed key for each passkey you add, and for each device a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with. When you sign up, Mailgun delivers a mail with a code that shows the address is yours. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. None of it is sold, or used for anything but running your network. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code>, or “Delete Account” in the apps, deletes everything on the server at once, and backups of it expire later.</p>
 </section>
 </main>
 <footer>

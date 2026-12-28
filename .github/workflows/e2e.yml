@@ -2,7 +2,7 @@
 name: End to end
 on:
   push:
-    paths: [src/**, tests/**, include/**, android/**, wintun/**, packaging/**, docs/install.ps1, Cargo.*, flake.*, .github/workflows/e2e.yml]
+    paths: [src/**, tests/**, include/**, android/**, apple/**, wintun/**, packaging/**, docs/install.ps1, Cargo.*, flake.*, .github/workflows/e2e.yml]
 permissions:
   contents: read
 concurrency:
@@ -64,6 +64,22 @@ jobs:
             { tail -50 emulator.log; exit 1; }
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
       - run: tests/android.py target/x86_64-unknown-linux-musl/release/riftdoor riftdoor.apk
+  apple:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: rustup update stable --no-self-update && packaging/phone.sh ios apple/build
+      - name: The app and its tunnel, for a device and for a Mac
+        run: |
+          for platform in iOS macOS; do
+            xcodebuild -quiet -project apple/Riftdoor.xcodeproj -scheme Riftdoor -destination "generic/platform=$platform" -derivedDataPath apple/build/dd build CODE_SIGNING_ALLOWED=NO
+          done
+      - name: The app in a simulator
+        run: apple/test.sh "$(xcrun simctl list devices available | grep -E '^ +iPhone' | grep -oE '[0-9A-F-]{36}' | head -1)"
   interface:
     strategy:
       fail-fast: false
@@ -80,7 +96,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo test --locked --test network --no-run
       - name: The real interface, names, routes and exit, as root
-        run: ${{ runner.os != 'Windows' && 'sudo -E env "PATH=$PATH"' || '' }} cargo test --locked --test network -- --ignored --nocapture
+        run: ${{ runner.os != 'Windows' && 'sudo -E env "PATH=$PATH"' || '' }} cargo test --locked --test network -- --ignored --nocapture the_real_interface
       - name: Clippy and the other tests, which Forgejo's runners do for the rest
         if: runner.os == 'Windows'
         run: |

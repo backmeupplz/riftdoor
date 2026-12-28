@@ -1,0 +1,7 @@
+PRODUCT_NAME = Tunnel
+PRODUCT_BUNDLE_IDENTIFIER = com.borodutch.riftdoor.tunnel
+INFOPLIST_FILE = Tunnel/Info.plist
+SKIP_INSTALL = YES
+APPLICATION_EXTENSION_API_ONLY = YES
+CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] = iOS.entitlements
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = Mac.entitlements
