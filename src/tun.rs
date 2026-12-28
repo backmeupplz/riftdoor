@@ -714,7 +714,7 @@ mod sys {
     fn rules(name: &str, want: &Want) -> String {
         let mut r = String::new();
         if want.offering
-            && let Some((_, out)) = default_interface()
+            && let Some((_, out, _)) = default_interface()
         {
             r += &format!("nat on {out} inet from {NET} to any -> ({out})\n");
         }
@@ -795,6 +795,9 @@ mod sys {
     pub fn leave_exit(tun: Option<(&str, &Want)>) -> Result<()> {
         USING.store(false, Ordering::Relaxed);
         let _ = pipe("/usr/sbin/scutil", &[], &format!("remove {RESOLVERS}\n"));
+        if let Some((_, real, Some(_))) = default_interface() {
+            quietly(&[format!("/sbin/route -q -n delete -ifscope {real} default")]);
+        }
         // Without the interface there are no routes to it either.
         let Some((name, want)) = tun else {
             // The rest are a running device's, which will replace the exit's too, but may not be there.
@@ -822,7 +825,14 @@ mod sys {
     }
 
     pub fn bypass(socket: &socket2::SockRef<'_>, v6: bool) {
-        let index = if USING.load(Ordering::Relaxed) { default_interface().map(|d| d.0) } else { None };
+        let real = if USING.load(Ordering::Relaxed) { default_interface() } else { None };
+        // A socket bound to an interface isn't offered the default route while other routes beat it, only one marked as that
+        // interface's own.
+        if let Some((_, name, Some(gateway))) = &real {
+            // The second is for one that is there with the last network's gateway.
+            quietly(&["add", "change"].map(|what| format!("/sbin/route -q -n {what} -ifscope {name} default {gateway}")));
+        }
+        let index = real.map(|d| d.0);
         // A dual-stack socket needs both; the one that doesn't apply fails harmlessly.
         if v6 {
             let _ = socket.bind_device_by_index_v6(index);
@@ -830,12 +840,13 @@ mod sys {
         let _ = socket.bind_device_by_index_v4(index);
     }
 
-    /// The interface of the real default route, which the two halves above leave in place.
-    fn default_interface() -> Option<(NonZeroU32, String)> {
+    /// The interface and gateway of the real default route, which the two halves above leave in place.
+    fn default_interface() -> Option<(NonZeroU32, String, Option<String>)> {
         let text = output("/sbin/route", &["-n", "get", "default"]).ok()?;
-        let name = text.lines().find_map(|l| l.trim().strip_prefix("interface: "))?.to_string();
+        let field = |name| text.lines().find_map(|l| l.trim().strip_prefix(name)).map(str::to_string);
+        let name = field("interface: ")?;
         let c = std::ffi::CString::new(name.clone()).ok()?;
-        Some((NonZeroU32::new(unsafe { libc::if_nametoindex(c.as_ptr()) })?, name))
+        Some((NonZeroU32::new(unsafe { libc::if_nametoindex(c.as_ptr()) })?, name, field("gateway: ")))
     }
 }
 
