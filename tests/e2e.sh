@@ -145,7 +145,9 @@ serve
 again "after a crash, and a while without the server"
 in_ x "pkill riftdoor" && sleep 3
 shut "when the exit died"
-in_ b "riftdoor remove a" >/dev/null && sleep 2
+in_ b "echo not-the-password | riftdoor remove a" >/dev/null 2>&1 && fail "removed a without the password"
+in_ b "echo correct-horse-battery | riftdoor remove a" >/dev/null || fail "couldn't remove a"
+sleep 2
 shut "when another device removed this one"
 echo "ok: with an exit chosen, traffic goes through it or waits"
 in_ a "riftdoor exit off"
@@ -161,6 +163,19 @@ try 20 "stock Alpine reaches b" stock "ping -c1 -W1 b.rift"
 in_ stock "riftdoor status | grep -q 'WARNING: the exit can.t be used.*iproute2'" || fail "status doesn't say why the exit can't be used"
 in_ stock "riftdoor exit off"
 echo "ok: an exit that can't be used says so"
+
+# Changing the password changes the network key as well. x is off meanwhile, and catches up later.
+in_ x "pkill riftdoor"
+in_ b "printf 'correct-horse-battery\ncorrect-horse-battery\n' | riftdoor password" >/dev/null 2>&1 && fail "took the old password as the new one"
+in_ b "printf 'correct-horse-battery\nanother-long-password\n' | riftdoor password" >/dev/null || fail "couldn't change the password"
+try 20 "stock has the new network key" stock "ping -c1 -W1 b.rift"
+up x
+try 20 "x was away when it changed, and b reaches it" b "ping -c1 -W1 x.rift"
+try 5 "both show the same network" x "riftdoor status | grep -qx '$(in_ b "riftdoor status | grep ^network")'"
+in_ b "! riftdoor status | grep -q '^a '" || fail "b still lists a"
+in_ a "pkill riftdoor; riftdoor logout && echo another-long-password | riftdoor login me@example.com --server http://203.0.113.10 --name a" >/dev/null
+up a
+try 20 "a signed in again with the new password" a "ping -c1 -W1 b.rift"
 
 # WireGuard's session is over after three quiet minutes, and the next packet waits for a new one.
 sleep 200

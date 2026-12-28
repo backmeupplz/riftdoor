@@ -1,9 +1,9 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use riftdoor::account::{self, SignIn, ask, change, find, keys, need_code, read_status};
+use riftdoor::account::{self, Change, SignIn, ask, change, keys, need_code, read_status};
 use riftdoor::proto::Msg;
-use riftdoor::state::{self, State};
+use riftdoor::state;
 use riftdoor::{Result, crypto, node, server, tun};
 
 const SUDO: &str = if cfg!(windows) { "" } else { "sudo " };
@@ -23,7 +23,7 @@ riftdoor: a private network for all your devices
   riftdoor exit off
   riftdoor offer-exit on|off    let the others do that through this device
   riftdoor name NAME            rename this device
-  riftdoor remove NAME          remove a device from the account
+  riftdoor remove NAME          remove a device, and change the network key it knows
   riftdoor logout               remove this one
 
   riftdoor password             change the password
@@ -68,6 +68,9 @@ fn flag(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
 async fn run(mut args: Vec<String>) -> Result<()> {
     let dir = state::dir();
     let (server, name) = (flag(&mut args, "--server")?, flag(&mut args, "--name")?);
+    let all = args.len();
+    args.retain(|a| a != "--force");
+    let force = args.len() < all;
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words[..] {
         ["signup", ref rest @ ..] if rest.len() < 2 => sign_in(&dir, true, rest.first().copied(), server, name).await,
@@ -122,11 +125,10 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         ["offer-exit", on @ ("on" | "off")] => change(&dir, |s| s.offer_exit = on == "on"),
         ["name", name] => change(&dir, |s| s.name = name.into()),
         ["remove", name] => {
-            let s = state::load(&dir)?;
-            let stranger = name.parse().ok().filter(|id| read_status(&dir).is_ok_and(|s| s.strangers.contains(id)));
-            let id = if let Some(id) = stranger { id } else { find(&dir, name)?.id };
-            ask(&dir, &s, Msg::Remove { id }).await?;
-            println!("Removed {name}. If it was lost or stolen, or never yours, change your password too.");
+            state::load(&dir)?;
+            let told = change_key(&dir, &password("Password: ")?, Change::Remove(name), force).await?;
+            println!("Removed {name}. {told}");
+            println!("If it was lost or stolen, or never yours, run `riftdoor password` on this device too.");
             Ok(())
         }
         ["logout"] => {
@@ -136,13 +138,10 @@ async fn run(mut args: Vec<String>) -> Result<()> {
             clean(&dir)
         }
         ["password"] => {
-            let s = state::load(&dir)?;
-            let old = password("Current password: ")?;
-            let new = new_password()?;
-            let (old, new) = (keys(&s, &old)?, keys(&s, &new)?);
-            let sealed = crypto::seal(&new.wrap, b"network", &s.network);
-            with_code(&dir, &s, |code| Msg::Password { auth: old.auth.into(), code, new_auth: new.auth.into(), sealed: sealed.clone() }).await?;
-            println!("Password changed. The devices in `riftdoor status` stay signed in, so remove any that isn't yours.");
+            state::load(&dir)?;
+            let (old, new) = (password("Current password: ")?, new_password()?);
+            let told = change_key(&dir, &old, Change::Password(&new), force).await?;
+            println!("Password changed. {told}");
             Ok(())
         }
         ["2fa", "on"] => {
@@ -232,7 +231,9 @@ async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<Stri
     };
     println!("Signed in as \"{name}\" to network {}. Now run: {SUDO}riftdoor install", node::fingerprint(&state::load(dir)?.network));
     if !new {
-        println!("`riftdoor status` on your other devices must show the same network. If it doesn't, don't trust the server.");
+        println!(
+            "`riftdoor status` on your other devices must show the same network once they're connected. If one doesn't, don't trust the server."
+        );
     }
     if new {
         println!("Nobody can reset your password, us included: it's what unlocks your network. Keep it in a password manager.");
@@ -279,10 +280,10 @@ fn new_password() -> Result<String> {
     Ok(p)
 }
 
-/// `ask`, and again with a two-factor code if the account has one.
-async fn with_code(dir: &Path, s: &State, m: impl Fn(Option<String>) -> Msg) -> Result<()> {
-    match ask(dir, s, m(None)).await {
-        Err(e) if need_code(&*e) => ask(dir, s, m(Some(line("Two-factor code: ")?))).await,
+/// `account::change_key`, and again with a two-factor code if the account has one.
+async fn change_key(dir: &Path, password: &str, what: Change<'_>, force: bool) -> Result<String> {
+    match account::change_key(dir, password, what, None, force).await {
+        Err(e) if need_code(&*e) => account::change_key(dir, password, what, Some(line("Two-factor code: ")?), force).await,
         r => r,
     }
 }

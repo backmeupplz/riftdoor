@@ -14,10 +14,10 @@ use tokio::sync::{Notify, mpsc};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::Result;
-use crate::crypto::{self, Key, Offer};
+use crate::crypto::{self, Key, NewKey, Offer, Vault};
 use crate::dns::{self, Resolver};
 use crate::link::Event;
-use crate::proto::{self, Code, Frame, Msg, Record, Signal, hex};
+use crate::proto::{self, Code, Frame, Kept, Msg, Record, Signal, hex};
 use crate::state::{self, Device, Memory, State, Status};
 use crate::tun::{self, Tun};
 
@@ -138,6 +138,10 @@ struct Node {
     resolver: Resolver,
     /// For what finishes later: a phone's lookups.
     events: mpsc::Sender<Event>,
+    /// The latest `state::NEW_KEY`, if it couldn't be written.
+    unsaved: Option<Vec<u8>>,
+    /// The server's network key isn't ours, and didn't come after ours either.
+    stuck: bool,
     /// The server's reason, once it no longer knows this device.
     signed_out: Option<String>,
     /// Why this run is over, once it is.
@@ -188,7 +192,7 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
         limiter: Arc::new(RateLimiter::new(&PublicKey::from(&key), HANDSHAKES)),
         key,
         network,
-        probe_key: crypto::derive(&network, b"", &[b"riftdoor probe"]),
+        probe_key: probe_key(&network),
         memory,
         connected: false,
         note: "connecting".into(),
@@ -212,6 +216,8 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
         kick,
         resolver: Resolver::default(),
         events: events_in.clone(),
+        unsaved: None,
+        stuck: false,
         signed_out: None,
         end: None,
         dirty: true,
@@ -282,6 +288,10 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
     result
 }
 
+fn probe_key(network: &Key) -> Key {
+    crypto::derive(network, b"", &[b"riftdoor probe"])
+}
+
 /// One socket for both IP versions, or IPv4 alone where there's no IPv6.
 fn udp_socket() -> Result<(UdpSocket, bool)> {
     use socket2::{Domain, Protocol, Socket, Type};
@@ -346,7 +356,7 @@ impl Node {
                 self.connected = false;
                 self.note = why.clone();
                 self.signed_out = Some(why);
-                self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.forget(id));
+                self.forget_all();
             }
             Event::Frame(Frame::Packet(from, data)) => self.on_wg(&data, Err(from)),
             Event::Frame(Frame::Signal(from, sealed)) => {
@@ -379,8 +389,7 @@ impl Node {
     fn on_msg(&mut self, m: Msg) {
         match m {
             Msg::Peer { id, slot, record, online } => {
-                let opened = crypto::open(&self.network, &proto::record_aad(id, slot), &record);
-                let record: Option<Record> = opened.and_then(|r| serde_json::from_slice(&r).ok());
+                let record = open_record(&self.network, id, slot, &record);
                 let key = record.as_ref().and_then(|r| <Key>::try_from(&r.key[..]).ok());
                 let key = key.map(PublicKey::from);
                 let pair = key.and_then(|k| crypto::pair_key(&self.network, &self.key, &k));
@@ -437,6 +446,11 @@ impl Node {
                     self.negotiate(id);
                 }
             }
+            Msg::NewKey { sealed } => {
+                self.reload(); // or an older one from the server could take the place of one that a command left here
+                self.follow(&sealed);
+                self.stuck = NewKey::open(&self.state.change_key, &sealed).is_none_or(|k| k.network != self.network);
+            }
             Msg::Gone { id } => {
                 self.strangers.remove(&id);
                 self.forget(id);
@@ -449,6 +463,11 @@ impl Node {
                 }
                 self.connected = true;
                 self.note.clear();
+                if self.stuck {
+                    self.note = "the server has a network key that this device can't move on to. If you removed a lost device, first change the \
+                                 password on the device you did that on. Then sign in again here"
+                        .into();
+                }
                 self.ask_address();
                 self.put();
             }
@@ -494,9 +513,7 @@ impl Node {
             self.note = format!("can't be an exit: {e}");
             eprintln!("{}", self.note);
         }
-        let record = Record { name: self.state.name.clone(), key: self.public.as_bytes().to_vec(), exit: self.tun.offering_exit() };
-        let record = serde_json::to_vec(&record).expect("a record serializes");
-        let record = crypto::seal(&self.network, &proto::record_aad(self.state.id, slot), &record);
+        let record = seal_record(&self.network, self.state.id, slot, &own_record(&self.state, slot, self.tun.offering_exit()));
         let _ = self.out.link.try_send(Frame::Msg(Msg::Put { slot, record }));
         self.dirty = true;
     }
@@ -541,6 +558,31 @@ impl Node {
         self.exit_error = error;
         tun::bypass(&(&self.out.udp).into(), self.out.v6);
         self.dirty = true;
+    }
+
+    /// Moves on to a new network key. Whoever has only the old one is out from here on: every tunnel and message key goes
+    /// with it, and the others have to show up again under the new one.
+    fn follow(&mut self, sealed: &[u8]) -> bool {
+        let Some(new) = NewKey::open(&self.state.change_key, sealed) else { return false };
+        if !new.replaces(&self.network) {
+            return false;
+        }
+        // On a full disk it still counts from now on, and is written once there is room.
+        let written = state::write(&self.dir, state::NEW_KEY, sealed, 0o600);
+        self.unsaved = written.is_err().then(|| sealed.into());
+        (self.network, self.probe_key) = (new.network, probe_key(&new.network));
+        (self.state.network, self.state.member) = (new.network.into(), new.member.into());
+        self.forget_all();
+        true
+    }
+
+    /// One that a command left here, so that this device doesn't depend on the server to pass on its own change.
+    fn follow_file(&mut self) -> bool {
+        std::fs::read(self.dir.join(state::NEW_KEY)).is_ok_and(|sealed| self.follow(&sealed))
+    }
+
+    fn forget_all(&mut self) {
+        self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.forget(id));
     }
 
     fn forget(&mut self, id: u64) {
@@ -1082,14 +1124,21 @@ impl Node {
     /// Picks up what a command changed.
     fn reload(&mut self) {
         match state::load(&self.dir) {
-            Ok(new) if new == self.state => {}
-            Ok(new) if new.id == self.state.id => {
-                let told = (&new.name, new.offer_exit) != (&self.state.name, self.state.offer_exit);
-                self.state = new;
-                if told && self.connected {
-                    self.put();
+            Ok(mut new) if new.id == self.state.id => {
+                self.state.change_key.clone_from(&new.change_key);
+                if new.network != self.state.network && self.follow_file() {
+                    self.kick.notify_one(); // to hear of the others again
                 }
-                self.dirty = true;
+                // Ours is the latest, even if it couldn't be written.
+                (new.network, new.member) = (self.state.network.clone(), self.state.member.clone());
+                if new != self.state {
+                    let told = (&new.name, new.offer_exit) != (&self.state.name, self.state.offer_exit);
+                    self.state = new;
+                    if told && self.connected {
+                        self.put();
+                    }
+                    self.dirty = true;
+                }
             }
             // Another login, or a logout: what was chosen before goes with it. The service manager restarts us.
             Ok(new) => {
@@ -1102,6 +1151,7 @@ impl Node {
             }
             Err(_) => {} // on Windows someone else may have it open; damaged, the last one stands
         }
+        self.unsaved.take_if(|k| state::write(&self.dir, state::NEW_KEY, k, 0o600).is_ok());
     }
 
     fn tun_failed(&mut self, why: &str) {
@@ -1147,13 +1197,9 @@ impl Node {
         found
     }
 
-    /// A name of its own for every device, ours too. Where two chose the same, neither gets it: each has the end of its
-    /// address behind it, which `clean_name` never gives, so nobody can take another's name by choosing it.
     fn names(&self) -> BTreeMap<u64, String> {
         let me = (self.state.id, clean_name(&self.state.name), self.memory.slot.unwrap_or_default());
-        let all: Vec<_> = self.peers.values().map(|p| (p.id, clean_name(&p.record.name), p.slot)).chain([me]).collect();
-        let same = |name: &String| all.iter().filter(|(_, n, _)| n == name).count() > 1;
-        all.iter().map(|(id, n, slot)| (*id, if same(n) { format!("{n}--{}-{}", slot >> 8, slot & 255) } else { n.clone() })).collect()
+        unique_names(self.peers.values().map(|p| (p.id, clean_name(&p.record.name), p.slot)).chain([me]).collect())
     }
 
     /// Why the exit that was chosen isn't carrying traffic, if one was and it isn't.
@@ -1201,7 +1247,8 @@ impl Node {
             network: fingerprint(&self.network),
             exit_problem,
             unprotected: self.unprotected.clone(),
-            strangers: self.strangers.iter().copied().collect(),
+            // With another network key than the rest, it's this device that is out of place.
+            strangers: if self.stuck { vec![] } else { self.strangers.iter().copied().collect() },
             devices,
         };
         if status != self.last_status {
@@ -1250,9 +1297,110 @@ pub fn clean_name(name: &str) -> String {
     if name.is_empty() { "device".into() } else { name.trim_end_matches('-').into() }
 }
 
+/// A name of its own for every device. Where two chose the same, neither gets it: each has the end of its address behind
+/// it, which `clean_name` never gives, so nobody can take another's name by choosing it.
+fn unique_names(all: Vec<(u64, String, u16)>) -> BTreeMap<u64, String> {
+    let same = |name: &String| all.iter().filter(|(_, n, _)| n == name).count() > 1;
+    all.iter().map(|(id, n, slot)| (*id, if same(n) { format!("{n}--{}-{}", slot >> 8, slot & 255) } else { n.clone() })).collect()
+}
+
 /// Makes the keys of a device that just signed in.
-pub fn new_state(server: String, email: String, id: u64, token: Vec<u8>, network: Vec<u8>, name: String) -> State {
-    State { server, email, id, token, network, key: crypto::random::<32>().to_vec(), name, offer_exit: false, exit: None }
+pub fn new_state(server: String, email: String, id: u64, token: Vec<u8>, vault: &Vault, name: String) -> State {
+    let (key, network) = (crypto::random::<32>().to_vec(), vault.network.to_vec());
+    let mut s = State { server, email, id, token, network, key, change_key: vec![], member: vec![], name, offer_exit: false, exit: None };
+    enroll(&mut s, vault);
+    s
+}
+
+/// Gives this device its own keys from the vault.
+fn enroll(s: &mut State, vault: &Vault) {
+    let device = public_key(s);
+    (s.change_key, s.member) = (vault.change_key(s.id, &device).into(), vault.member_key(s.id, &device).into());
+}
+
+fn public_key(s: &State) -> Vec<u8> {
+    let key: Key = s.key[..].try_into().expect("checked when loaded");
+    PublicKey::from(&StaticSecret::from(key)).as_bytes().to_vec()
+}
+
+fn own_record(s: &State, slot: u16, exit: bool) -> Record {
+    let r = Record { name: s.name.clone(), key: public_key(s), exit, proof: vec![] };
+    Record { proof: if s.member.is_empty() { vec![] } else { r.proof(&s.member, s.id, slot) }, ..r }
+}
+
+fn seal_record(network: &Key, id: u64, slot: u16, r: &Record) -> Vec<u8> {
+    crypto::seal(network, &proto::record_aad(id, slot), &serde_json::to_vec(r).expect("a record serializes"))
+}
+
+fn open_record(network: &Key, id: u64, slot: u16, sealed: &[u8]) -> Option<Record> {
+    serde_json::from_slice(&crypto::open(network, &proto::record_aad(id, slot), sealed)?).ok()
+}
+
+/// Who a new network key goes to.
+pub struct Change {
+    pub vault: Vault,
+    pub devices: Vec<Kept>,
+    /// The new key for this device itself.
+    pub own: Vec<u8>,
+    /// Names: of the other devices that get it, and of those that can't prove who they are, which have to sign in again.
+    /// The one to remove is in the second list too if it can't, unless its id was given: it may not be the one it says it is.
+    pub kept: Vec<String>,
+    pub lost: Vec<String>,
+}
+
+/// Makes a new network key for this device, at address `slot`, and the others in `list` (what the server sends at first),
+/// except the one that `gone` is the name, address or id of. `s` gets the keys here that a device from before 0.2 lacks.
+pub fn change_network_key(s: &mut State, slot: u16, vault: &Vault, list: &[Msg], gone: Option<&str>) -> Result<Change> {
+    let new = vault.next();
+    // The server could send an old vault, to have us give a removed device the next key as well.
+    if !new.replaces(&s.network) {
+        return Err("the server sent an older network key than this device has, so nothing was changed".into());
+    }
+    enroll(s, vault);
+    let mut others = BTreeMap::new();
+    for m in list {
+        if let Msg::Peer { id, slot, record, .. } = m
+            && *id != s.id
+        {
+            others.insert(*id, (*slot, open_record(&vault.network, *id, *slot, record)));
+        }
+    }
+    // One that can't be read goes by its id, as in the warning that `riftdoor status` has about it.
+    let names = others.iter().map(|(id, (slot, r))| (*id, r.as_ref().map_or_else(|| id.to_string(), |r| clean_name(&r.name)), *slot));
+    let names = unique_names(names.chain([(s.id, clean_name(&s.name), slot)]).collect());
+    let gone = gone.map(|g| g.trim_end_matches(".rift").to_lowercase());
+    let mut target = None;
+    if let Some(gone) = &gone {
+        let is_it = |id: &u64, slot: u16| names[id] == *gone || tun::ip(slot).to_string() == *gone || id.to_string() == *gone;
+        let found: Vec<u64> = others.iter().filter(|(id, (slot, _))| is_it(id, *slot)).map(|(id, _)| *id).collect();
+        let [id] = found[..] else {
+            let all: Vec<_> = others.keys().map(|id| &*names[id]).collect();
+            return Err(format!("there's no one other device called {gone}, only: {}", all.join(", ")).into());
+        };
+        target = Some(id);
+    }
+    let keep = |id, slot, record: &Record| {
+        let proof = record.proof(&new.member_key(id, &record.key), id, slot);
+        let record = Record { proof, ..record.clone() };
+        Kept { id, record: seal_record(&new.network, id, slot, &record), key: new.seal_to(id, &record.key) }
+    };
+    let me = keep(s.id, slot, &own_record(s, slot, s.offer_exit));
+    let (own, mut devices, mut kept, mut lost) = (me.key.clone(), vec![me], vec![], vec![]);
+    for (id, (slot, record)) in others {
+        // The network key opened the record, but a device that was removed before could know that too, from one that is
+        // being removed now. The proof takes a key that it was never given.
+        let proven = record.filter(|r| r.proof == r.proof(&vault.member_key(id, &r.key), id, slot));
+        match proven {
+            Some(_) if target == Some(id) => {}
+            Some(r) => {
+                devices.push(keep(id, slot, &r));
+                kept.push(names[&id].clone());
+            }
+            None if gone == Some(id.to_string()) => {} // nothing it says about itself was gone by
+            None => lost.push(names[&id].clone()),
+        }
+    }
+    Ok(Change { vault: new, devices, own, kept, lost })
 }
 
 /// For `status`: enough of the network key to compare two devices by eye.

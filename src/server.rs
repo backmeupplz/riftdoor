@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS devices (
   id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, token BLOB NOT NULL UNIQUE,
-  slot INTEGER, record BLOB, created INTEGER NOT NULL DEFAULT 0, UNIQUE (account, slot)
+  slot INTEGER, record BLOB, created INTEGER NOT NULL DEFAULT 0, new_key BLOB, UNIQUE (account, slot)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS claimed (yes INTEGER PRIMARY KEY) STRICT;
 ";
@@ -119,6 +119,8 @@ struct Proven {
     id: i64,
     sealed: Vec<u8>,
     totp: Option<Vec<u8>>,
+    /// The same as the database has it.
+    sealed_totp: Option<Vec<u8>>,
 }
 
 pub struct Running {
@@ -133,8 +135,11 @@ pub async fn start(config: Config) -> Result<Running> {
     let db = Connection::open(&config.db)?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch(SCHEMA)?;
-    if db.prepare("SELECT created FROM devices").is_err() {
-        db.execute("ALTER TABLE devices ADD COLUMN created INTEGER NOT NULL DEFAULT 0", [])?; // 0.1.0 had none
+    // What 0.1 had no use for yet.
+    for column in ["created INTEGER NOT NULL DEFAULT 0", "new_key BLOB"] {
+        if db.prepare(&format!("SELECT {} FROM devices", column.split(' ').next().unwrap_or_default())).is_err() {
+            db.execute(&format!("ALTER TABLE devices ADD COLUMN {column}"), [])?;
+        }
     }
     let (http, udp) = (TcpListener::bind(config.http).await?, UdpSocket::bind(config.udp).await?);
     let (http_addr, udp_addr) = (http.local_addr()?, udp.local_addr()?);
@@ -234,7 +239,8 @@ impl Server {
         from: IpAddr,
     ) -> Result<Option<(i64, u64, bool)>> {
         for _ in 0..8 {
-            let Frame::Msg(m) = proto::read(r).await? else { return Err("not signed in".into()) };
+            let len = r.read_u32().await? as usize;
+            let Frame::Msg(m) = proto::body(r, len, proto::MAX_STRANGER).await? else { return Err("not signed in".into()) };
             let reply = match m {
                 Msg::Hello { token, watch } => match self.device(&token) {
                     Ok((account, id)) => return Ok(Some((account, id, watch))),
@@ -274,7 +280,8 @@ impl Server {
             Ok(list) => list,
             Err(e) => return write(&mut w, &Frame::Msg(e.into())).await,
         };
-        let size = first.iter().map(|m| if let Msg::Peer { record, .. } = m { record.len() + 64 } else { 64 }).sum();
+        let size = first.iter().map(|m| 64 + if let Msg::Peer { record: b, .. } | Msg::NewKey { sealed: b } = m { b.len() } else { 0 }).sum();
+        let given = if let Some(Msg::NewKey { sealed }) = first.first() { Some(sealed.clone()) } else { None };
         let held = self.room(&room, size).ok_or("no memory left for another list")?;
         // Only `online` keeps a device's queue open, so taking it out of there ends the connection.
         let (replies, own) = (tx.downgrade(), watch.then_some(tx));
@@ -288,10 +295,15 @@ impl Server {
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(w.shutdown().await?)
         });
-        let (mut asked, mut since) = (0, Instant::now());
+        let (mut asked, mut since, mut unlocked) = (0, Instant::now(), None);
         let read = async {
             loop {
-                match timeout(SILENCE, proto::read(&mut r)).await?? {
+                let len = timeout(SILENCE, r.read_u32()).await?? as usize;
+                // Only a `Rekey` is larger than the rest, and that takes the password. Its bytes count like those that wait.
+                let max = if unlocked.is_some() { proto::MAX_REKEY } else { proto::MAX_FRAME };
+                let large = len > proto::MAX_FRAME && len <= max;
+                let _held = if large { Some(self.room(&room, len).ok_or("no memory left for a large request")?) } else { None };
+                match timeout(SILENCE, proto::body(&mut r, len, max)).await?? {
                     // Nothing real is this large, and a slow device's queue is ours to hold.
                     Frame::Packet(_, body) | Frame::Signal(_, body) if body.len() > 4096 => return Err("oversized frame".into()),
                     Frame::Packet(to, body) => self.pass(account, (id, serial), to, Frame::Packet(id, body))?,
@@ -305,9 +317,9 @@ impl Server {
                         } else if asked > 20 {
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }
-                        let reply = self.request(account, id, m).unwrap_or_else(Msg::from);
+                        let tx = replies.upgrade().ok_or("disconnected")?; // before anything is done for a device that is out
+                        let reply = self.request(account, id, &given, &mut unlocked, m).unwrap_or_else(Msg::from);
                         let last = matches!(reply, Msg::Error { code: Code::SignedOut, .. });
-                        let tx = replies.upgrade().ok_or("disconnected")?;
                         // A device busy with a full queue of packets can do without the answer to a keepalive.
                         if (!self.queue(&room, &tx, Frame::Msg(reply)) && !keepalive) || last {
                             return Result::<()>::Ok(());
@@ -352,7 +364,9 @@ impl Server {
         Ok(())
     }
 
-    fn request(&self, account: i64, id: u64, m: Msg) -> Result<Msg, Refused> {
+    /// `given`: the network key this connection began with. `unlocked`: what it may change that key of, having shown the
+    /// password.
+    fn request(&self, account: i64, id: u64, given: &Option<Vec<u8>>, unlocked: &mut Option<Proven>, m: Msg) -> Result<Msg, Refused> {
         if m == Msg::Ok {
             return Ok(Msg::Ok);
         }
@@ -368,63 +382,94 @@ impl Server {
                 if slot == 0 || slot == u16::MAX || record.len() > 1024 {
                     return Err(Refused(Code::Other, "bad address or record"));
                 }
-                let sql = "UPDATE devices SET slot = ?, record = ? WHERE id = ? AND account = ?";
-                match lock(&self.db).execute(sql, params![slot, record, id as i64, account]) {
+                // Not over the record that came with a newer network key: the others couldn't read this one.
+                let sql = "UPDATE devices SET slot = ?, record = ? WHERE id = ? AND account = ? AND new_key IS ?";
+                match lock(&self.db).execute(sql, params![slot, record, id as i64, account, given]) {
                     Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => {
                         return Err(Refused(Code::SlotTaken, "another device has that address"));
                     }
-                    Ok(0) => return Err(SIGNED_OUT),
+                    Ok(0) => return Err(Refused(Code::Other, "the network key just changed, so connect again")),
                     n => n?,
                 };
                 self.announce(account, id, Msg::Peer { id, slot, record, online: true });
             }
             Msg::Remove { id: gone } => {
-                let n = lock(&self.db).execute("DELETE FROM devices WHERE id = ? AND account = ?", params![gone as i64, account])?;
-                if n == 0 {
-                    return Err(Refused(Code::Other, "no such device"));
+                if gone != id {
+                    return Err(Refused(Code::Other, "removing another device takes a newer version of Riftdoor on this one"));
                 }
+                lock(&self.db).execute("DELETE FROM devices WHERE id = ? AND account = ?", params![gone as i64, account])?;
                 self.hang_up(account, gone);
             }
-            Msg::Password { auth, code, new_auth, sealed } => {
-                check_secrets(&new_auth, &sealed)?;
-                self.limit(format!("check {id}"), 20)?;
-                let a = self.check("id", &account, &auth, code.as_deref())?;
-                let salt = random::<16>();
-                let totp = a.totp.map(|t| crypto::seal(&totp_key(&new_auth), b"", &t));
-                // Whoever signed in with the old password and never came up, so that no list shows them, is out as well.
-                let unseen: Vec<i64> = {
-                    let db = lock(&self.db);
-                    db.execute(
-                        "UPDATE accounts SET salt = ?, auth = ?, sealed = ?, totp = ? WHERE id = ?",
-                        params![salt, sha256(&[&salt, &new_auth]), sealed, totp, account],
-                    )?;
-                    let mut q = db.prepare_cached("DELETE FROM devices WHERE account = ? AND slot IS NULL AND id != ? RETURNING id")?;
-                    q.query_map(params![account, id as i64], |r| r.get(0))?.collect::<Result<_, _>>()?
-                };
-                unseen.into_iter().for_each(|d| self.hang_up(account, d as u64));
+            Msg::Unlock { auth, code } => {
+                let a = self.check_again(&lock(&self.db), account, id, &auth, code.as_deref())?;
+                return Ok(Msg::Vault { sealed: unlocked.insert(a).sealed.clone() });
+            }
+            Msg::Rekey { was, sealed, auth, devices } => {
+                let a = unlocked.take().ok_or(Refused(Code::Denied, "this takes the password"))?;
+                // More room than `Put` gives: a record can grow when it is written anew, and mustn't block this.
+                let fits =
+                    sealed.len() <= 1024 && devices.len() <= DEVICES as usize && devices.iter().all(|d| d.record.len().max(d.key.len()) <= 2048);
+                if !(auth.is_empty() || auth.len() == 32) || !fits {
+                    return Err(Refused(Code::Other, "bad request"));
+                }
+                self.rekey(&a, &was, &sealed, &auth, devices)?;
             }
             Msg::TwoFactor { auth, secret, code } => {
-                self.limit(format!("check {id}"), 20)?;
                 let on = !secret.is_empty();
                 if on && secret.len() != 20 {
                     return Err(Refused(Code::Other, "bad secret"));
                 }
                 // Turning it on is confirmed by a code from the new secret, turning it off by one from the old.
-                self.check("id", &account, &auth, (!on).then_some(&code))?;
+                let db = lock(&self.db); // for all of it: with another password by then, nothing would open that key
+                self.check_again(&db, account, id, &auth, (!on).then_some(&code))?;
                 let step = if on { totp_step(&secret, &code, now()) } else { Some(0) };
                 let step = step.ok_or(Refused(Code::Denied, "that code is wrong"))?;
                 let totp = on.then(|| crypto::seal(&totp_key(&auth), b"", &secret));
-                lock(&self.db).execute("UPDATE accounts SET totp = ?, totp_step = ? WHERE id = ?", params![totp, step as i64, account])?;
+                db.execute("UPDATE accounts SET totp = ?, totp_step = ? WHERE id = ?", params![totp, step as i64, account])?;
             }
             Msg::DeleteAccount { auth, code } => {
-                self.limit(format!("check {id}"), 20)?;
-                self.check("id", &account, &auth, code.as_deref())?;
+                self.check_again(&lock(&self.db), account, id, &auth, code.as_deref())?;
                 lock(&self.db).execute("DELETE FROM accounts WHERE id = ?", [account])?;
                 lock(&self.online).remove(&account);
             }
             _ => return Err(Refused(Code::Other, "unknown request")),
         }
         Ok(Msg::Ok)
+    }
+
+    /// Puts a new network key in place, and a new password if there is one, all at once or not at all. Devices that weren't
+    /// given the key are out, those that no list shows included.
+    fn rekey(&self, a: &Proven, was: &[u8], sealed: &[u8], auth: &[u8], devices: Vec<proto::Kept>) -> Result<(), Refused> {
+        let gone: Vec<i64> = {
+            let mut db = lock(&self.db);
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            // Two at once would leave some devices with one key and the vault with the other, or undo a new second factor.
+            let sql = "UPDATE accounts SET sealed = ? WHERE id = ? AND sealed = ? AND totp IS ?";
+            if tx.execute(sql, params![sealed, a.id, was, a.sealed_totp])? == 0 {
+                return Err(Refused(Code::Other, "another device changed the account just now, so try again"));
+            }
+            if !auth.is_empty() {
+                let salt = random::<16>();
+                let totp = a.totp.as_ref().map(|t| crypto::seal(&totp_key(auth), b"", t));
+                let sql = "UPDATE accounts SET salt = ?, auth = ?, totp = ? WHERE id = ?";
+                tx.execute(sql, params![salt, sha256(&[&salt, auth]), totp, a.id])?;
+            }
+            tx.execute("UPDATE devices SET new_key = NULL WHERE account = ?", [a.id])?;
+            for d in devices {
+                let sql = "UPDATE devices SET record = ?, new_key = ? WHERE id = ? AND account = ?";
+                tx.execute(sql, params![d.record, d.key, d.id as i64, a.id])?;
+            }
+            let gone = tx
+                .prepare("DELETE FROM devices WHERE account = ? AND new_key IS NULL RETURNING id")?
+                .query_map([a.id], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            tx.commit()?;
+            gone
+        };
+        gone.into_iter().for_each(|d| self.hang_up(a.id, d as u64));
+        // Everyone comes back as if from being offline, so there is one way to learn a new key.
+        lock(&self.online).remove(&a.id);
+        Ok(())
     }
 
     /// Ends a removed device's connection, which goes with its queue, and tells the others.
@@ -442,24 +487,24 @@ impl Server {
         }
     }
 
-    /// Every other device, then `Ready`.
+    /// The latest network key if it ever changed, every other device, then `Ready`.
     fn list(&self, account: i64, me: u64) -> Result<Vec<Msg>, Refused> {
-        let rows: Vec<(u64, Option<u16>, Option<Vec<u8>>)> = {
+        type Row = (u64, Option<u16>, Option<Vec<u8>>, Option<Vec<u8>>);
+        let rows: Vec<Row> = {
             let db = lock(&self.db);
             let old = now().saturating_sub(UNUSED) as i64;
             db.execute("DELETE FROM devices WHERE account = ? AND slot IS NULL AND created < ?", params![account, old])?;
-            let mut q = db.prepare_cached("SELECT id, slot, record FROM devices WHERE account = ?")?;
-            q.query_map([account], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
+            let mut q = db.prepare_cached("SELECT id, slot, record, iif(id = ?2, new_key, NULL) FROM devices WHERE account = ?1")?;
+            q.query_map([account, me as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
         };
         // It may have been removed since its token was looked up.
-        if !rows.iter().any(|r| r.0 == me) {
-            return Err(SIGNED_OUT);
-        }
+        let mine = rows.iter().find(|r| r.0 == me).ok_or(SIGNED_OUT)?;
+        let new_key = mine.3.clone().map(|sealed| Msg::NewKey { sealed });
         let online = lock(&self.online);
         let is_online = |id: &u64| online.get(&account).is_some_and(|a| a.devices.contains_key(id));
         let others = rows.into_iter().filter(|r| r.0 != me);
-        let peers = others.filter_map(|(id, slot, record)| Some(Msg::Peer { id, slot: slot?, record: record?, online: is_online(&id) }));
-        Ok(peers.chain([Msg::Ready { udp: self.udp_port }]).collect())
+        let peers = others.filter_map(|(id, slot, record, _)| Some(Msg::Peer { id, slot: slot?, record: record?, online: is_online(&id) }));
+        Ok(new_key.into_iter().chain(peers).chain([Msg::Ready { udp: self.udp_port }]).collect())
     }
 
     fn device(&self, token: &[u8]) -> Result<(i64, u64), Refused> {
@@ -483,8 +528,8 @@ impl Server {
         let salt = random::<16>();
         // Random, and so never the same as a deleted account's.
         let account = (u64::from_be_bytes(random()) >> 1) as i64;
+        let mut db = lock(&self.db);
         {
-            let mut db = lock(&self.db);
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let claimed = "SELECT EXISTS (SELECT 1 FROM accounts) OR EXISTS (SELECT 1 FROM claimed)";
             if !self.config.open_signup && tx.query_row(claimed, [], |r| r.get(0))? {
@@ -500,19 +545,21 @@ impl Server {
             tx.execute("INSERT OR IGNORE INTO claimed VALUES (1)", [])?;
             tx.commit()?;
         }
-        self.add_device(account, sealed)
+        self.add_device(&db, account, sealed)
     }
 
     fn login(&self, email: &str, auth: &[u8], code: Option<&str>, from: IpAddr) -> Result<Msg, Refused> {
         // Guesses are counted by where they come from, never by account: that would let anyone lock its owner out.
         self.limit(format!("login {}", network(from, 4)), 30)?;
-        let a = self.check("email", &normal_email(email), auth, code)?;
-        self.add_device(a.id, &a.sealed)
+        // One lock for both, so that a password or network key that changes meanwhile finds the device there, or not at all.
+        let db = lock(&self.db);
+        let a = self.check(&db, "email", &normal_email(email), auth, code)?;
+        self.add_device(&db, a.id, &a.sealed)
     }
 
-    fn add_device(&self, account: i64, sealed: &[u8]) -> Result<Msg, Refused> {
+    fn add_device(&self, db: &Connection, account: i64, sealed: &[u8]) -> Result<Msg, Refused> {
         let (token, id) = (random::<32>(), u64::from_be_bytes(random()));
-        let n = lock(&self.db).execute(
+        let n = db.execute(
             "INSERT INTO devices (id, account, token, created) SELECT ?1, ?2, ?3, ?4 WHERE (SELECT count(*) FROM devices WHERE account = ?2) < ?5",
             params![id as i64, account, sha256(&[&token]), now() as i64, DEVICES],
         )?;
@@ -522,18 +569,28 @@ impl Server {
         Ok(Msg::Session { token: token.to_vec(), id, sealed: sealed.to_vec() })
     }
 
+    /// `check` for a device that is signed in. Wrong tries count for it alone, so a stolen one can't use up those of the
+    /// device it is about to be removed from.
+    fn check_again(&self, db: &Connection, account: i64, id: u64, auth: &[u8], code: Option<&str>) -> Result<Proven, Refused> {
+        let tries = format!("check {id}");
+        self.limit(tries.clone(), 20)?;
+        let a = self.check(db, "id", &account, auth, code)?;
+        lock(&self.limits).remove(&tries);
+        Ok(a)
+    }
+
     /// The password, and the two-factor code if the account has one. Each code works once. An account that doesn't exist
     /// takes as long, and gets the same answer, as a wrong password.
-    fn check(&self, column: &str, value: &dyn ToSql, auth: &[u8], code: Option<&str>) -> Result<Proven, Refused> {
+    fn check(&self, db: &Connection, column: &str, value: &dyn ToSql, auth: &[u8], code: Option<&str>) -> Result<Proven, Refused> {
         type Row = (i64, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, i64);
-        let db = lock(&self.db);
         let sql = format!("SELECT id, salt, auth, sealed, totp, totp_step FROM accounts WHERE {column} = ?");
         let row: Option<Row> = db.prepare_cached(&sql)?.query_row([value], |r| r.try_into()).optional()?;
-        let (id, salt, hash, sealed, totp, last) = row.unwrap_or((0, vec![0; 16], vec![0; 32], vec![], None, 0));
+        let (id, salt, hash, sealed, sealed_totp, last) = row.unwrap_or((0, vec![0; 16], vec![0; 32], vec![], None, 0));
         #[allow(deprecated)] // ring's constant-time comparison has no other home yet
         ring::constant_time::verify_slices_are_equal(&sha256(&[&salt, auth]), &hash).map_err(|_| DENIED)?;
         // Sealed with what only the password gives, so a copy of the database doesn't have the second factor either.
-        let totp = totp.map(|t| crypto::open(&totp_key(auth), b"", &t).ok_or(Refused(Code::Other, "the two-factor key is damaged"))).transpose()?;
+        let open = |t: &Vec<u8>| crypto::open(&totp_key(auth), b"", t).ok_or(Refused(Code::Other, "the two-factor key is damaged"));
+        let totp = sealed_totp.as_ref().map(open).transpose()?;
         if let Some(secret) = &totp {
             let code = code.ok_or(Refused(Code::NeedCode, "this account needs its two-factor code"))?;
             // Counted by account, since only someone who has the password gets here.
@@ -547,7 +604,7 @@ impl Server {
             };
             db.execute("UPDATE accounts SET totp_step = ? WHERE id = ?", params![step as i64, id])?;
         }
-        Ok(Proven { id, sealed, totp })
+        Ok(Proven { id, sealed, totp, sealed_totp })
     }
 
     /// At most `max` an hour for `key`.

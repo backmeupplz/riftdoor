@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::proto::hex;
+use crate::{crypto::NewKey, proto::hex};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -16,12 +16,18 @@ pub struct State {
     pub id: u64,
     #[serde(with = "hex")]
     pub token: Vec<u8>,
-    /// The network key every device of the account shares.
+    /// The network key every device of the account shares, as of signing in. `load` gives the latest.
     #[serde(with = "hex")]
     pub network: Vec<u8>,
     /// This device's WireGuard private key.
     #[serde(with = "hex")]
     pub key: Vec<u8>,
+    /// Opens new network keys (`crypto::Vault::change_key`). Empty from versions before 0.2.
+    #[serde(with = "hex", default)]
+    pub change_key: Vec<u8>,
+    /// Proves this device's record (`crypto::Vault::member_key`). It changes with the network key.
+    #[serde(with = "hex", default)]
+    pub member: Vec<u8>,
     pub name: String,
     /// Offer this device as an exit.
     #[serde(default)]
@@ -94,6 +100,10 @@ pub struct Device {
     pub received: u64,
 }
 
+/// The latest network key, as the server sent it: sealed to this device. Not in `state.json`, where a command that saves
+/// what it read a moment ago could bring the old one back.
+pub const NEW_KEY: &str = "network.key";
+
 /// How to run what changes the machine.
 pub const AS_ROOT: &str = if cfg!(windows) { "run this in a terminal opened as administrator" } else { "run this as root, with sudo" };
 
@@ -115,9 +125,19 @@ pub fn load(dir: &Path) -> Result<State> {
         std::io::ErrorKind::PermissionDenied => AS_ROOT.to_string(),
         _ => format!("{}: {e}", path.display()),
     })?;
-    let s: State = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut s: State = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     if s.network.len() != 32 || s.key.len() != 32 {
         return Err(format!("{}: bad key length", path.display()).into());
+    }
+    match std::fs::read(dir.join(NEW_KEY)) {
+        // Checked before it was written. One that doesn't open is from before this device last signed in.
+        Ok(sealed) => {
+            if let Some(new) = NewKey::open(&s.change_key, &sealed) {
+                (s.network, s.member) = (new.network.into(), new.member.into());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", dir.join(NEW_KEY).display()).into()),
     }
     Ok(s)
 }
@@ -147,7 +167,13 @@ pub fn write(dir: &Path, name: &str, body: &[u8], mode: u32) -> Result<()> {
         f.sync_all()?; // the status is soon old anyway, and written while a phone is in someone's pocket
     }
     drop(f); // Windows won't rename a file that is open
-    Ok(std::fs::rename(&tmp, dir.join(name))?)
+    std::fs::rename(&tmp, dir.join(name))?;
+    // A power cut mustn't bring an old key back.
+    #[cfg(unix)]
+    if name == NEW_KEY {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

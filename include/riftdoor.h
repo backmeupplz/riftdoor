@@ -24,7 +24,8 @@ extern "C" {
  *   {"do": "status"}
  *       {"email": ..., "server": ..., "status": {"connected": true, "name": ..., "ip": ..., "note": "", "devices":
  *       [{"name", "ip", "online", "exit", "using_exit", "path", "sent", "received"}, ...], "exit_problem": why no
- *       traffic goes through the exit that was chosen, "network": the same on every device or the server is lying,
+ *       traffic goes through the exit that was chosen, "network": the same on every device or the server is lying
+ *       (one that was off when a device was removed or the password changed has the old one until it's connected),
  *       "strangers": [ids of devices that aren't part of this network]}}, with "email" null while
  *       signed out and "status" null before the first start. Only reads files, and is current to about 3 seconds while
  *       traffic flows. If the system killed the tunnel it still says "connected", so ask the system whether it runs.

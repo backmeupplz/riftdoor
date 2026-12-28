@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use riftdoor::link::{Link, connect};
-use riftdoor::proto::{self, Code, Frame, Msg};
+use riftdoor::proto::{self, Code, Frame, Kept, Msg};
 use riftdoor::{crypto, server};
 use tokio::time::timeout;
 
@@ -71,6 +71,7 @@ impl Srv {
             match link.next().await.unwrap() {
                 Msg::Peer { id, .. } => ids.push(id),
                 Msg::Ready { .. } => return (link, ids),
+                Msg::NewKey { .. } => {}
                 m => panic!("{m:?}"),
             }
         }
@@ -95,6 +96,16 @@ async fn hears_nothing(link: &mut Link) {
     assert!(heard.is_err(), "{heard:?}");
 }
 
+/// A command's change of the network key, and of the password too if there's a new one. Whoever isn't in `stay` is out.
+async fn rekey(link: &mut Link, auth: u8, code: Option<String>, new: Option<u8>, stay: &[u64]) -> Msg {
+    let was = match ask(link, Msg::Unlock { auth: vec![auth; 32], code }).await {
+        Msg::Vault { sealed } => sealed,
+        m => return m,
+    };
+    let devices = stay.iter().map(|&id| Kept { id, record: vec![5; 40], key: vec![6; 40] }).collect();
+    ask(link, Msg::Rekey { was, sealed: crypto::random::<60>().to_vec(), auth: new.map_or(vec![], |n| vec![n; 32]), devices }).await
+}
+
 #[tokio::test]
 async fn a_removed_device_loses_its_open_connections() {
     let s = start().await;
@@ -109,11 +120,11 @@ async fn a_removed_device_loses_its_open_connections() {
     hears_nothing(&mut owner).await;
 
     let (mut cmd, _) = s.hello(&token_a, true).await;
-    assert_eq!(ask(&mut cmd, Msg::Remove { id: b }).await, Msg::Ok);
+    assert_eq!(rekey(&mut cmd, 1, None, None, &[a]).await, Msg::Ok);
     assert_eq!(owner.next().await.unwrap(), Msg::Gone { id: b });
     assert_eq!(code(ask(&mut command, Msg::Put { slot: 9, record: vec![7; 40] }).await), Code::SignedOut);
     assert!(timeout(Duration::from_secs(5), device.next()).await.unwrap().is_err(), "disconnected");
-    hears_nothing(&mut owner).await;
+    assert!(timeout(Duration::from_secs(5), owner.next()).await.unwrap().is_err(), "has to come back for the new key");
 }
 
 #[tokio::test]
@@ -131,7 +142,7 @@ async fn a_deleted_accounts_connection_reaches_nobody_else() {
 #[tokio::test]
 async fn strangers_cant_lock_an_owner_out_or_learn_who_has_an_account() {
     let s = start().await;
-    let (token, _) = s.session(signup("owner@example.com", 1)).await;
+    let (token, me) = s.session(signup("owner@example.com", 1)).await;
     // The limit is on where guesses come from, whoever they're for.
     for i in 0..30 {
         let whose = if i % 2 == 0 { "owner@example.com" } else { "nobody@example.com" };
@@ -141,14 +152,13 @@ async fn strangers_cant_lock_an_owner_out_or_learn_who_has_an_account() {
     assert_eq!(one, two);
     // The owner's device can still do everything.
     let (mut cmd, _) = s.hello(&token, true).await;
-    let change = Msg::Password { auth: vec![1; 32], code: None, new_auth: vec![4; 32], sealed: vec![0; 60] };
-    assert_eq!(ask(&mut cmd, change).await, Msg::Ok);
+    assert_eq!(rekey(&mut cmd, 1, None, Some(4), &[me]).await, Msg::Ok);
 }
 
 #[tokio::test]
 async fn wrong_codes_are_counted_and_the_database_doesnt_have_their_key() {
     let s = start().await;
-    let (token, _) = s.session(signup("owner@example.com", 1)).await;
+    let (token, me) = s.session(signup("owner@example.com", 1)).await;
     let secret = crypto::random::<20>().to_vec();
     let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 30;
     let (mut cmd, _) = s.hello(&token, true).await;
@@ -157,8 +167,7 @@ async fn wrong_codes_are_counted_and_the_database_doesnt_have_their_key() {
     let stored: Vec<u8> = ["server.db", "server.db-wal"].iter().flat_map(|f| std::fs::read(s.dir.join(f)).unwrap_or_default()).collect();
     assert!(!stored.windows(20).any(|w| w == secret), "the two-factor key is in the database as it is");
     // It outlives a change of the password that seals it.
-    let change = |code| Msg::Password { auth: vec![1; 32], code, new_auth: vec![4; 32], sealed: vec![0; 60] };
-    assert_eq!(ask(&mut cmd, change(Some(crypto::totp(&secret, step)))).await, Msg::Ok);
+    assert_eq!(rekey(&mut cmd, 1, Some(crypto::totp(&secret, step)), Some(4), &[me]).await, Msg::Ok);
 
     let with = |code: String| Msg::Login { email: "owner@example.com".into(), auth: vec![4; 32], code: Some(code) };
     for _ in 0..10 {
@@ -170,7 +179,7 @@ async fn wrong_codes_are_counted_and_the_database_doesnt_have_their_key() {
 #[tokio::test]
 async fn a_new_password_ends_what_the_old_one_let_in_unseen() {
     let s = start().await;
-    let (token_a, _) = s.session(signup("owner@example.com", 1)).await;
+    let (token_a, a) = s.session(signup("owner@example.com", 1)).await;
     let (token_b, b) = s.session(login("owner@example.com", 1)).await; // never came up, so no list has it
     let (token_c, c) = s.session(login("owner@example.com", 1)).await;
     let (mut unseen, _) = s.hello(&token_b, false).await;
@@ -178,11 +187,42 @@ async fn a_new_password_ends_what_the_old_one_let_in_unseen() {
     assert_eq!(ask(&mut seen, Msg::Put { slot: 3, record: vec![1; 40] }).await, Msg::Ok);
     let (mut cmd, listed) = s.hello(&token_a, true).await;
     assert!(listed.contains(&c) && !listed.contains(&b));
-    let change = Msg::Password { auth: vec![1; 32], code: None, new_auth: vec![4; 32], sealed: vec![0; 60] };
-    assert_eq!(ask(&mut cmd, change).await, Msg::Ok);
+    assert_eq!(rekey(&mut cmd, 1, None, Some(4), &[a, c]).await, Msg::Ok);
     while unseen.next().await.is_ok() {} // disconnected
     assert_eq!(code(s.say(Msg::Hello { token: token_b, watch: true }).await), Code::SignedOut);
     s.hello(&token_c, true).await;
+}
+
+/// A connection from before the change has the old key, and what it seals with that nobody could read.
+#[tokio::test]
+async fn an_entry_under_the_old_key_doesnt_replace_a_new_one() {
+    let s = start().await;
+    let (token_a, a) = s.session(signup("owner@example.com", 1)).await;
+    let (token_b, b) = s.session(login("owner@example.com", 1)).await;
+    let ((mut cmd, _), (mut old, _)) = (s.hello(&token_a, true).await, s.hello(&token_b, true).await);
+    assert_eq!(ask(&mut old, Msg::Put { slot: 3, record: vec![1; 40] }).await, Msg::Ok);
+    assert_eq!(rekey(&mut cmd, 1, None, None, &[a, b]).await, Msg::Ok);
+    assert_eq!(code(ask(&mut old, Msg::Put { slot: 3, record: vec![2; 40] }).await), Code::Other);
+    let (mut new, _) = s.hello(&token_b, true).await;
+    assert_eq!(ask(&mut new, Msg::Put { slot: 3, record: vec![3; 40] }).await, Msg::Ok);
+}
+
+/// The change was started before the second factor was there, and would take it off again.
+#[tokio::test]
+async fn a_new_password_doesnt_undo_a_second_factor() {
+    let s = start().await;
+    let (token, me) = s.session(signup("owner@example.com", 1)).await;
+    let ((mut cmd, _), (mut other, _)) = (s.hello(&token, true).await, s.hello(&token, true).await);
+    let Msg::Vault { sealed: was } = ask(&mut cmd, Msg::Unlock { auth: vec![1; 32], code: None }).await else { panic!() };
+    let secret = crypto::random::<20>().to_vec();
+    let step = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 30;
+    let on = Msg::TwoFactor { auth: vec![1; 32], secret: secret.clone(), code: crypto::totp(&secret, step) };
+    assert_eq!(ask(&mut other, on).await, Msg::Ok);
+    let devices = vec![Kept { id: me, record: vec![5; 40], key: vec![6; 40] }];
+    let change = Msg::Rekey { was, sealed: vec![1; 60], auth: vec![4; 32], devices };
+    assert_eq!(code(ask(&mut cmd, change.clone()).await), Code::Other);
+    assert_eq!(code(ask(&mut cmd, change).await), Code::Denied, "each one takes the password again");
+    assert_eq!(code(s.say(login("owner@example.com", 1)).await), Code::NeedCode);
 }
 
 #[tokio::test]

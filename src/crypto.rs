@@ -78,6 +78,99 @@ pub fn password_keys(host: &str, email: &str, password: &str) -> PasswordKeys {
     PasswordKeys { auth: derive(&master, b"", &[b"riftdoor auth"]), wrap: derive(&master, b"", &[b"riftdoor wrap"]) }
 }
 
+/// How many network keys back a device may have fallen and still catch up. More than that, and it signs in again.
+const PAST: usize = 32;
+const MARK: usize = 16;
+
+/// What the password seals: the network key, and what it takes to change it.
+pub struct Vault {
+    /// Makes each device's change key and member key. No device keeps it, so one that is taken can't change the network
+    /// key, read what the others are sent when it does change, or pass for one of them.
+    root: Key,
+    pub network: Key,
+    /// Marks of the network keys before this one, oldest first.
+    past: Vec<u8>,
+}
+
+impl Default for Vault {
+    fn default() -> Self {
+        Vault { root: random(), network: random(), past: Vec::new() }
+    }
+}
+
+impl Vault {
+    pub fn open(wrap: &Key, sealed: &[u8]) -> Option<Vault> {
+        if let Some(network) = open(wrap, b"network", sealed) {
+            // From version 0.1.0, which sealed the network key alone. The root key it gets here is new each time, and the
+            // account keeps the one from its first change.
+            return Some(Vault { network: network.try_into().ok()?, ..Vault::default() });
+        }
+        let v = open(wrap, b"vault", sealed)?;
+        let (root, rest) = v.split_first_chunk()?;
+        let (network, past) = rest.split_first_chunk()?;
+        Some(Vault { root: *root, network: *network, past: past.into() })
+    }
+
+    pub fn seal(&self, wrap: &Key) -> Vec<u8> {
+        seal(wrap, b"vault", &[&self.root[..], &self.network, &self.past].concat())
+    }
+
+    /// The same account with a new network key.
+    pub fn next(&self) -> Vault {
+        let past = [&self.past[..], &mark(&self.network)].concat();
+        Vault { root: self.root, network: random(), past: past[past.len().saturating_sub(PAST * MARK)..].into() }
+    }
+
+    /// Whether a device with this network key can move on to ours.
+    pub fn replaces(&self, network: &[u8]) -> bool {
+        self.past.as_chunks().0.contains(&mark(network))
+    }
+
+    /// The key that a new network key reaches this one device under. It is bound to the device's own WireGuard key, since
+    /// the server picks the ids and could give a removed device's to a new one.
+    pub fn change_key(&self, id: u64, device: &[u8]) -> Key {
+        derive(&self.root, b"", &[b"riftdoor change", &id.to_be_bytes(), device])
+    }
+
+    /// Shows, to someone with the password, that this device was given this very network key by someone with the password.
+    /// A removed device never gets the one for the next, even from another device that did.
+    pub fn member_key(&self, id: u64, device: &[u8]) -> Key {
+        derive(&self.root, b"", &[b"riftdoor member", &mark(&self.network), &id.to_be_bytes(), device])
+    }
+
+    /// The network key for one device.
+    pub fn seal_to(&self, id: u64, device: &[u8]) -> Vec<u8> {
+        let plain = [&self.network[..], &self.member_key(id, device), &self.past].concat();
+        seal(&self.change_key(id, device), b"new network key", &plain)
+    }
+}
+
+/// What `Vault::seal_to` seals.
+pub struct NewKey {
+    pub network: Key,
+    pub member: Key,
+    past: Vec<u8>,
+}
+
+impl NewKey {
+    pub fn open(change_key: &[u8], sealed: &[u8]) -> Option<NewKey> {
+        let v = open(change_key.try_into().ok()?, b"new network key", sealed)?;
+        let (network, rest) = v.split_first_chunk()?;
+        let (member, past) = rest.split_first_chunk()?;
+        Some(NewKey { network: *network, member: *member, past: past.into() })
+    }
+
+    /// Whether it came after this one. An older key sent again didn't, nor did one that was made on some other device
+    /// without knowing of ours.
+    pub fn replaces(&self, network: &[u8]) -> bool {
+        self.past.as_chunks().0.contains(&mark(network))
+    }
+}
+
+fn mark(network: &[u8]) -> [u8; MARK] {
+    sha256(&[b"riftdoor network key", network])[..MARK].try_into().expect("16 bytes")
+}
+
 pub fn normal_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
@@ -253,6 +346,38 @@ mod tests {
         assert_ne!(a.auth, a.wrap);
         assert_ne!(a.auth, password_keys("one.example", "you@example.com", "correct horse").auth);
         assert_ne!(a.auth, password_keys("two.example", "me@example.com", "correct horse").auth);
+    }
+
+    #[test]
+    fn a_network_key_only_moves_forward() {
+        let (wrap, first) = (random(), Vault::default());
+        let second = first.next();
+        let third = Vault::open(&wrap, &second.seal(&wrap)).unwrap().next();
+        let key = first.change_key(1, b"device");
+        assert_eq!(third.change_key(1, b"device"), key);
+        let sent = |v: &Vault| NewKey::open(&key, &v.seal_to(1, b"device")).unwrap();
+        assert_eq!((sent(&second).network, sent(&second).member), (second.network, second.member_key(1, b"device")));
+        assert!(sent(&second).replaces(&first.network) && sent(&third).replaces(&first.network), "missing one is fine");
+        assert!(!sent(&third).replaces(&third.network), "nothing new");
+        assert!(!sent(&second).replaces(&third.network), "an old one again");
+        assert!(!sent(&first.next().next()).replaces(&second.network), "made without knowing of ours");
+        assert!(third.replaces(&first.network) && !second.replaces(&third.network));
+
+        // Another device's change key opens nothing: not under the same id, nor with the same WireGuard key.
+        let others = [first.change_key(2, b"device"), first.change_key(1, b"another"), Vault::default().change_key(1, b"device")];
+        assert!(others.iter().all(|k| NewKey::open(k, &second.seal_to(1, b"device")).is_none()));
+        assert!(NewKey::open(&[], &second.seal_to(1, b"device")).is_none(), "a device from 0.1.0 has none");
+        assert_ne!(first.member_key(1, b"device"), second.member_key(1, b"device"));
+
+        let late = (0..PAST).fold(first.next(), |v, _| v.next());
+        assert!(!late.replaces(&first.network) && late.past.len() == PAST * MARK);
+        assert!(Vault::open(&random(), &first.seal(&wrap)).is_none());
+    }
+
+    #[test]
+    fn a_vault_from_0_1_0_opens() {
+        let (wrap, network) = (random(), random::<32>());
+        assert_eq!(Vault::open(&wrap, &seal(&wrap, b"network", &network)).unwrap().network, network);
     }
 
     #[test]

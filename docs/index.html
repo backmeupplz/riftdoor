@@ -94,7 +94,7 @@
   </article>
   <article>
     <h2>The server passes sealed packets it has no key to</h2>
-    <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network.</p>
+    <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network. When you remove a device, the others get a new key, and nothing sent under that one opens with the old.</p>
   </article>
   <article>
     <h2>Your traffic can leave through any device you trust</h2>
@@ -120,7 +120,7 @@
 
 <section id="privacy">
   <h2>What Riftdoor Cloud knows about you</h2>
-  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), and for each device a sealed entry, its address in your network and a hash of what it signs in with. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything on the server at once, and backups of it expire later.</p>
+  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), and for each device a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything on the server at once, and backups of it expire later.</p>
 </section>
 </main>
 <footer>

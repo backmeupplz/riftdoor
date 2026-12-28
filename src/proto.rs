@@ -4,9 +4,13 @@
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::Result;
+use crate::{Result, crypto};
 
 pub const MAX_FRAME: usize = 64 * 1024;
+/// From someone who hasn't signed in.
+pub const MAX_STRANGER: usize = 8 * 1024;
+/// A `Msg::Rekey`, which has a record and a key for each device: enough for as many as an account may have.
+pub const MAX_REKEY: usize = 4 * 1024 * 1024;
 /// The UDP question a device asks to learn its public address, and the answer.
 pub const WHOAMI: u8 = 0xD0;
 pub const YOUARE: u8 = 0xD1;
@@ -51,17 +55,26 @@ pub enum Msg {
         #[serde(with = "hex")]
         record: Vec<u8>,
     },
+    /// This device leaves. The others are removed by a `Rekey` without them.
     Remove {
         id: u64,
     },
-    Password {
+    /// Shows the password, asks for the `Vault`, and allows a `Rekey` on this connection.
+    Unlock {
         #[serde(with = "hex")]
         auth: Vec<u8>,
         code: Option<String>,
+    },
+    /// A new network key: `sealed` takes the vault's place if that is still `was`, and every device that isn't listed is
+    /// out. With `auth`, the password changes too.
+    Rekey {
         #[serde(with = "hex")]
-        new_auth: Vec<u8>,
+        was: Vec<u8>,
         #[serde(with = "hex")]
         sealed: Vec<u8>,
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        devices: Vec<Kept>,
     },
     /// Turns two-factor sign-in on (`secret`, with a first `code` from it) or off (no `secret`).
     TwoFactor {
@@ -81,6 +94,15 @@ pub enum Msg {
         #[serde(with = "hex")]
         token: Vec<u8>,
         id: u64,
+        #[serde(with = "hex")]
+        sealed: Vec<u8>,
+    },
+    Vault {
+        #[serde(with = "hex")]
+        sealed: Vec<u8>,
+    },
+    /// The latest network key, sealed to this device. Comes before the others' records, which are sealed with it.
+    NewKey {
         #[serde(with = "hex")]
         sealed: Vec<u8>,
     },
@@ -131,6 +153,16 @@ fn plain_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error
     Ok(plain(&String::deserialize(d)?))
 }
 
+/// A device that stays when the network key changes: its record under the new key, and that key sealed to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Kept {
+    pub id: u64,
+    #[serde(with = "hex")]
+    pub record: Vec<u8>,
+    #[serde(with = "hex")]
+    pub key: Vec<u8>,
+}
+
 /// What the devices of a network know about each other. Sealed with the network key, so the server can't read or
 /// change it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,6 +172,17 @@ pub struct Record {
     pub key: Vec<u8>,
     /// Lets the others send their internet traffic out through it.
     pub exit: bool,
+    /// That the device itself says all this, to whoever has the password (`Record::proof`). Empty from versions before 0.2.
+    #[serde(with = "hex", default)]
+    pub proof: Vec<u8>,
+}
+
+impl Record {
+    /// With the device's `crypto::Vault::member_key`. The network key alone doesn't show who wrote a record: any device
+    /// has that, and a removed one had it.
+    pub fn proof(&self, member: &[u8], id: u64, slot: u16) -> Vec<u8> {
+        crypto::derive(member, &record_aad(id, slot), &[b"riftdoor record", &[self.exit.into()], &self.key, self.name.as_bytes()]).into()
+    }
 }
 
 pub fn record_aad(id: u64, slot: u16) -> Vec<u8> {
@@ -208,11 +251,19 @@ impl Frame {
 /// Reads one frame. Not cancel-safe: give it a task of its own.
 pub async fn read(r: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
     let len = r.read_u32().await? as usize;
-    if len == 0 || len > MAX_FRAME {
+    body(r, len, MAX_FRAME).await
+}
+
+/// The rest of a frame, after its length.
+pub async fn body(r: &mut (impl AsyncRead + Unpin), len: usize, max: usize) -> Result<Frame> {
+    if len == 0 || len > max {
         return Err("bad frame length".into());
     }
-    let mut buf = vec![0; len];
-    r.read_exact(&mut buf).await?;
+    // Grows as it arrives, so claiming a large frame costs us nothing.
+    let mut buf = Vec::new();
+    if r.take(len as u64).read_to_end(&mut buf).await? < len {
+        return Err("the connection ended inside a frame".into());
+    }
     Frame::decode(buf[0], &buf[1..])
 }
 

@@ -13,9 +13,9 @@ use std::{
     sync::Mutex,
 };
 
-use riftdoor::crypto::{self, PasswordKeys};
+use riftdoor::crypto::{self, NewKey, PasswordKeys, Vault};
 use riftdoor::link::connect;
-use riftdoor::proto::{self, Code, Frame, Msg, Record};
+use riftdoor::proto::{self, Code, Frame, Kept, Msg, Record};
 use riftdoor::state::{self, State, Status};
 #[cfg(unix)]
 use riftdoor::{dns, phone};
@@ -51,16 +51,42 @@ impl Net {
 
     /// As a signed-in command.
     async fn ask(&self, s: &State, m: Msg) -> Msg {
-        let mut link = connect(&self.url, &mut Vec::new()).await.unwrap();
-        link.send(Msg::Hello { token: s.token.clone(), watch: true }).await.unwrap();
-        while !matches!(link.next().await.unwrap(), Msg::Ready { .. }) {}
-        link.send(m).await.unwrap();
-        link.next().await.unwrap()
+        self.ask_all(s, vec![m]).await.1.pop().unwrap()
     }
 
-    fn device(&self, name: &str, session: Msg, network: &[u8]) -> Device {
+    /// What the server says first, and its answers.
+    async fn ask_all(&self, s: &State, all: Vec<Msg>) -> (Vec<Msg>, Vec<Msg>) {
+        let mut link = connect(&self.url, &mut Vec::new()).await.unwrap();
+        link.send(Msg::Hello { token: s.token.clone(), watch: true }).await.unwrap();
+        let (mut list, mut answers) = (Vec::new(), Vec::new());
+        while !matches!(list.last(), Some(Msg::Ready { .. })) {
+            list.push(link.next().await.unwrap());
+        }
+        for m in all {
+            link.send(m).await.unwrap();
+            answers.push(link.next().await.unwrap());
+        }
+        (list, answers)
+    }
+
+    /// `riftdoor remove`, as run on `d`. Gives the vault before, and the names of who got a new key and who couldn't.
+    async fn remove(&self, d: &mut Device, gone: &str) -> (Vault, Vec<String>, Vec<String>) {
+        let (list, answers) = self.ask_all(&d.state, vec![unlock()]).await;
+        let [Msg::Vault { sealed: was }] = &answers[..] else { panic!("{answers:?}") };
+        let vault = Vault::open(&keys().wrap, was).unwrap();
+        d.state = state::load(&d.dir).unwrap();
+        let slot = slot(d);
+        let change = node::change_network_key(&mut d.state, slot, &vault, &list, Some(gone)).unwrap();
+        d.save();
+        let rekey = Msg::Rekey { was: was.clone(), sealed: change.vault.seal(&keys().wrap), auth: vec![], devices: change.devices };
+        assert_eq!(self.ask_all(&d.state, vec![unlock(), rekey]).await.1[1], Msg::Ok);
+        state::write(&d.dir, state::NEW_KEY, &change.own, 0o600).unwrap();
+        (vault, change.kept, change.lost)
+    }
+
+    fn device(&self, name: &str, session: Msg, vault: &Vault) -> Device {
         let Msg::Session { token, id, .. } = session else { panic!("{session:?}") };
-        let state = node::new_state(self.url.clone(), "me@example.com".into(), id, token, network.into(), name.into());
+        let state = node::new_state(self.url.clone(), "me@example.com".into(), id, token, vault, name.into());
         let mut d = Device { dir: self.dir.join(name), state, nic: None, task: None };
         d.save();
         d.start();
@@ -116,6 +142,7 @@ impl Device {
         let t = self.task.take().unwrap();
         t.abort();
         let _ = t.await;
+        let _ = std::fs::remove_file(self.dir.join("status.json")); // or `until` would believe it
     }
 
     fn status(&self) -> Status {
@@ -187,14 +214,25 @@ fn login(auth: &[u8], code: Option<String>) -> Msg {
     Msg::Login { email: EMAIL.into(), auth: auth.into(), code }
 }
 
-async fn three(net: &Net) -> (Device, Device, Device) {
-    let network = crypto::random::<32>();
-    let a = net.device("a", net.say(signup(crypto::seal(&keys().wrap, b"network", &network))).await, &network);
+fn unlock() -> Msg {
+    Msg::Unlock { auth: keys().auth.into(), code: None }
+}
+
+fn slot(d: &Device) -> u16 {
+    state::memory(&d.dir).slot.unwrap_or_default()
+}
+
+async fn log_in(net: &Net, name: &str) -> Device {
     let session = net.say(login(&keys().auth, None)).await;
     let Msg::Session { sealed, .. } = &session else { panic!("{session:?}") };
-    assert_eq!(crypto::open(&keys().wrap, b"network", sealed).unwrap(), network, "a new device learns the network key");
-    let b = net.device("b", session, &network);
-    let c = net.device("c", net.say(login(&keys().auth, None)).await, &network);
+    let vault = Vault::open(&keys().wrap, sealed).expect("a new device learns the network key");
+    net.device(name, session, &vault)
+}
+
+async fn three(net: &Net) -> (Device, Device, Device) {
+    let vault = Vault::default();
+    let a = net.device("a", net.say(signup(vault.seal(&keys().wrap))).await, &vault);
+    let (b, c) = (log_in(net, "b").await, log_in(net, "c").await);
     for d in [&a, &b, &c] {
         d.until("saw the others", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
     }
@@ -234,7 +272,7 @@ async fn devices_reach_each_other_and_go_direct() {
 #[tokio::test]
 async fn an_exit_carries_internet_traffic_for_its_own_network_only() {
     let net = Net::start(false).await;
-    let (mut a, mut b, _c) = three(&net).await;
+    let (mut a, mut b, mut c) = three(&net).await;
     let out = Ipv4Addr::new(1, 1, 1, 1);
     b.state.offer_exit = true;
     b.save();
@@ -269,8 +307,20 @@ async fn an_exit_carries_internet_traffic_for_its_own_network_only() {
     a.send(a.ip(), Ipv4Addr::new(169, 254, 169, 254), b"secrets?").await;
     a.send(a.ip(), Ipv4Addr::new(192, 168, 1, 1), b"router?").await;
     assert_eq!(b.receive(Duration::from_secs(1)).await, None);
+    // The exit stays the same device when the network key changes.
+    net.remove(&mut b, "c").await;
+    a.until("lost c", |s| s.connected && s.devices.len() == 1 && s.devices[0].using_exit).await;
+    for _ in 0..20 {
+        a.send(a.ip(), out, b"again").await;
+        got = b.receive(Duration::from_millis(500)).await;
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got, Some((a.ip(), b"again".to_vec())));
+    c.crash().await;
     // Nobody else can turn an exit off, not even by signing the device out.
-    assert_eq!(net.ask(&b.state, Msg::Remove { id: a.state.id }).await, Msg::Ok);
+    net.remove(&mut b, "a").await;
     a.until("was signed out", |s| s.note.contains("removed")).await;
     a.until("still held traffic back", |s| s.exit_problem.contains("blocked")).await;
 }
@@ -291,23 +341,206 @@ async fn an_address_and_a_key_belong_to_one_device() {
     assert_eq!(state::memory(&b.dir).slot.map(riftdoor::tun::ip), b.status().ip);
 
     // A device that takes another's name gets neither that name nor the other's traffic.
-    let mut d = net.device("d", net.say(login(&keys().auth, None)).await, &a.state.network);
+    let mut d = log_in(&net, "d").await;
     a.until("saw d", |s| s.devices.iter().any(|d| d.name == "d")).await;
     d.state.name = "b".into();
     d.save();
     a.until("told the two apart", |s| s.devices.iter().filter(|d| d.name.starts_with("b--")).count() == 2).await;
+    // Nor is either of them removed in its place.
+    let (list, _) = net.ask_all(&a.state, vec![unlock()]).await;
+    let Msg::Session { sealed, .. } = net.say(login(&keys().auth, None)).await else { panic!() };
+    let (vault, mut s) = (Vault::open(&keys().wrap, &sealed).unwrap(), a.state.clone());
+    let refused = node::change_network_key(&mut s, slot(&a), &vault, &list, Some("b")).err().unwrap().to_string();
+    assert!(refused.contains("no one other device called b"), "{refused}");
+    let change = node::change_network_key(&mut s, slot(&a), &vault, &list, Some(&d.ip().to_string())).unwrap();
+    assert!(change.devices.iter().any(|x| x.id == b.state.id) && !change.devices.iter().any(|x| x.id == d.state.id));
+    // The twin can't prove that it's b, and goes by its id without anything to force.
+    let change = node::change_network_key(&mut s, slot(&a), &vault, &list, Some(&id.to_string())).unwrap();
+    assert!(change.lost.is_empty() && !change.devices.iter().any(|x| x.id == id), "{:?}", change.lost);
 }
 
 #[tokio::test]
 async fn removed_devices_are_out() {
     let net = Net::start(false).await;
-    let (a, b, c) = three(&net).await;
+    let (a, b, mut c) = three(&net).await;
     a.reaches(&b).await;
-    assert_eq!(net.ask(&c.state, Msg::Remove { id: b.state.id }).await, Msg::Ok);
+    net.remove(&mut c, "b").await;
     a.until("forgot b", |s| s.devices.len() == 1).await;
     b.until("knew it was removed", |s| s.note.contains("removed") && s.devices.is_empty()).await;
     b.send(b.ip(), a.ip(), b"still here?").await;
     assert_eq!(a.receive(Duration::from_secs(1)).await, None);
+    a.reaches(&c).await;
+}
+
+#[tokio::test]
+async fn removing_a_device_changes_the_network_key() {
+    let net = Net::start(false).await;
+    let (mut a, _b, mut c) = three(&net).await;
+    let mut away = log_in(&net, "away").await;
+    a.until("saw all of them", |s| s.devices.len() == 3 && s.devices.iter().all(|d| d.online)).await;
+    let network = |d: &Device| state::load(&d.dir).unwrap().network;
+    let next = async |d: &Device, was: &[u8]| {
+        d.until("got a new network key", |_| network(d) != was).await;
+        network(d)
+    };
+    away.until("had an address", |s| s.ip.is_some()).await;
+    let (first, address) = (network(&a), away.ip());
+    away.crash().await;
+
+    // Two changes while a device is away. The list still shows it, and it comes back at once with the latest key.
+    let (old, kept, lost) = net.remove(&mut c, "b.rift").await;
+    assert_eq!((&old.network[..], kept.len(), lost.len()), (&first[..], 2, 0));
+    assert!(kept.contains(&"a".into()) && kept.contains(&"away".into()));
+    let second = next(&a, &first).await;
+    a.until("lost b", |s| s.connected && s.devices.len() == 2 && s.devices.iter().any(|d| d.ip == address && !d.online)).await;
+    let _extra = log_in(&net, "extra").await;
+    c.until("saw the extra one", |s| s.devices.len() == 3).await;
+    net.remove(&mut c, "extra").await;
+    let third = next(&a, &second).await;
+    a.until("lost the extra one", |s| s.connected && s.devices.len() == 2).await;
+    assert_eq!(network(&away), first);
+    away.start();
+    away.until("came back", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
+    assert_eq!(network(&away), third);
+    away.reaches(&a).await;
+    c.reaches(&away).await;
+    let earlier = std::fs::read(away.dir.join(state::NEW_KEY)).unwrap();
+
+    // One that can't be written counts all the same, and is written as soon as it can be.
+    let file = away.dir.join(state::NEW_KEY);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    let _more = log_in(&net, "more").await;
+    c.until("saw one more", |s| s.devices.len() == 3).await;
+    net.remove(&mut c, "more").await;
+    let third = next(&a, &third).await;
+    away.until("moved on", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
+    away.reaches(&a).await;
+    std::fs::remove_dir_all(&file).unwrap();
+    assert_eq!(next(&away, &network(&away)).await, third);
+
+    // The key outlives a restart and a command that saves what it read before the change.
+    a.crash().await;
+    a.save();
+    assert_eq!((&a.state.network, network(&a)), (&first, third.clone()));
+    a.start();
+    a.until("came back too", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
+    a.reaches(&c).await;
+
+    // The removed device with a dishonest server, which lets it back in: everyone ignores it.
+    let session = net.say(login(&keys().auth, None)).await;
+    let back = net.device("back", session, &old);
+    back.until("was let in", |s| s.connected && s.ip.is_some()).await;
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!((a.status().devices.len(), back.status().devices.len()), (2, 0));
+
+    // Nor does a running device take a key it had before, or one made without knowing of its own.
+    let key = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(<crypto::Key>::try_from(&away.state.key[..]).unwrap()));
+    let fork = old.next().seal_to(away.state.id, key.as_bytes());
+    assert!(NewKey::open(&away.state.change_key, &fork).unwrap().replaces(&first));
+    let db = rusqlite::Connection::open(net.dir.join("server.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    for sealed in [earlier, fork] {
+        away.crash().await;
+        assert_eq!(db.execute("UPDATE devices SET new_key = ? WHERE id = ?", rusqlite::params![sealed, away.state.id as i64]).unwrap(), 1);
+        away.start();
+        away.until("refused it", |s| s.connected && s.note.contains("can't move on to")).await;
+        assert_eq!(network(&away), third);
+        a.reaches(&away).await;
+    }
+
+    // Nor does an old vault from the server make a device give its next key away.
+    let mut s = state::load(&c.dir).unwrap();
+    assert!(node::change_network_key(&mut s, 0, &old, &[], None).is_err());
+}
+
+#[tokio::test]
+async fn devices_from_before_change_keys_sign_in_again() {
+    let net = Net::start(false).await;
+    let network = crypto::random::<32>();
+    let session = net.say(signup(crypto::seal(&keys().wrap, b"network", &network))).await; // as 0.1.0 did
+    let Msg::Session { sealed, .. } = &session else { panic!("{session:?}") };
+    let vault = Vault::open(&keys().wrap, sealed).unwrap();
+    let legacy = |d: &mut Device| {
+        (d.state.change_key, d.state.member) = (vec![], vec![]);
+        d.save();
+    };
+    let mut a = net.device("a", session, &vault);
+    let (mut b, _gone) = (log_in(&net, "b").await, log_in(&net, "gone").await);
+    legacy(&mut a);
+    legacy(&mut b);
+    a.until("saw the others", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
+    sleep(Duration::from_secs(2)).await; // for b to have told the server
+    let (_, kept, mut lost) = net.remove(&mut a, "gone").await;
+    lost.sort();
+    assert_eq!((kept.len(), &lost[..]), (0, &["b".to_string(), "gone".into()][..]));
+    b.until("was signed out", |s| s.note.contains("sign in again")).await;
+
+    // From then on it's like any other account.
+    let (c, _d) = (log_in(&net, "c").await, log_in(&net, "d").await);
+    a.until("saw c and d", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
+    assert_eq!(net.remove(&mut a, "d").await.1, ["c"]);
+    a.until("kept c", |s| s.connected && s.devices.len() == 1).await;
+    a.reaches(&c).await;
+}
+
+/// Two stolen devices and a dishonest server, against the entries that a removal goes by.
+#[test]
+fn only_devices_that_prove_themselves_get_the_next_key() {
+    let first = Vault::default();
+    let make = |id, name: &str| node::new_state("".into(), EMAIL.into(), id, vec![], &first, name.into());
+    let (mut me, phone, laptop, nas) = (make(1, "me"), make(2, "phone"), make(3, "laptop"), make(4, "nas"));
+    let entry = |network: &crypto::Key, s: &State, name: &str, proof_name: &str| {
+        let key = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(<crypto::Key>::try_from(&s.key[..]).unwrap()));
+        let mut r = Record { name: proof_name.into(), key: key.as_bytes().to_vec(), exit: false, proof: vec![] };
+        r.proof = r.proof(&s.member, s.id, s.id as u16);
+        r.name = name.into();
+        let record = crypto::seal(network, &proto::record_aad(s.id, s.id as u16), &serde_json::to_vec(&r).unwrap());
+        Msg::Peer { id: s.id, slot: s.id as u16, record, online: true }
+    };
+    let honest = |s: &State| entry(&first.network, s, &s.name, &s.name);
+
+    let list = [honest(&phone), honest(&laptop), honest(&nas)];
+    let change = node::change_network_key(&mut me, 1, &first, &list, Some("phone")).unwrap();
+    assert_eq!((&change.kept[..], change.lost.len()), (&["laptop".to_string(), "nas".into()][..], 0));
+    assert!(!change.devices.iter().any(|d| d.id == phone.id));
+
+    // A name is the device's own: swapping two of them shows, whichever is to be removed.
+    let swapped = [entry(&first.network, &phone, "nas", "nas"), honest(&laptop), entry(&first.network, &nas, "phone", "nas")];
+    let fooled = node::change_network_key(&mut me, 1, &first, &swapped, Some("phone")).unwrap();
+    assert_eq!(fooled.lost, ["phone"], "the nas under a name it didn't choose");
+
+    // The stolen laptop learns the next network key and seals the phone's old entry with it. That doesn't bring it back.
+    let laptop_key = change.devices.iter().find(|d| d.id == laptop.id).unwrap();
+    let new = NewKey::open(&laptop.change_key, &laptop_key.key).unwrap();
+    assert!(change.devices.iter().all(|d| NewKey::open(&phone.change_key, &d.key).is_none()));
+    me.network = new.network.into();
+    let kept = |s: &State| {
+        let record = change.devices.iter().find(|d| d.id == s.id).unwrap().record.clone();
+        Msg::Peer { id: s.id, slot: s.id as u16, record, online: false }
+    };
+    for name in ["phone", "nas"] {
+        for s in [phone.clone(), State { member: new.member.into(), ..phone.clone() }] {
+            let list = [entry(&new.network, &s, name, name), kept(&laptop), kept(&nas)];
+            let next = node::change_network_key(&mut me, 1, &change.vault, &list, Some("laptop")).unwrap();
+            assert_eq!((next.kept.len(), next.lost.len(), next.devices.len()), (1, 1, 2), "me and the nas stay");
+            assert!(!next.devices.iter().any(|d| d.id == phone.id));
+        }
+    }
+
+    // However often the key changes, what a device keeps on disk is the latest.
+    let dir = std::env::temp_dir().join(format!("riftdoor-test-{:016x}", u64::from_be_bytes(crypto::random())));
+    state::save(&dir, &nas).unwrap();
+    let (mut vault, nas_key) = (first.next(), &change.devices.iter().find(|d| d.id == nas.id).unwrap().key);
+    assert!(NewKey::open(&nas.change_key, nas_key).is_some());
+    let Msg::Peer { record, .. } = honest(&nas) else { panic!() };
+    let record: Record = serde_json::from_slice(&crypto::open(&first.network, &proto::record_aad(4, 4), &record).unwrap()).unwrap();
+    for _ in 0..40 {
+        vault = vault.next();
+        state::write(&dir, state::NEW_KEY, &vault.seal_to(nas.id, &record.key), 0o600).unwrap();
+    }
+    assert_eq!(state::load(&dir).unwrap().network, vault.network);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[tokio::test]
@@ -315,7 +548,7 @@ async fn devices_the_server_makes_up_are_ignored() {
     let net = Net::start(false).await;
     let (a, ..) = three(&net).await;
     // It signs in with the password's hash, as the server could, but doesn't know the network key.
-    let _fake = net.device("fake", net.say(login(&keys().auth, None)).await, &crypto::random::<32>());
+    let _fake = net.device("fake", net.say(login(&keys().auth, None)).await, &Vault::default());
     sleep(Duration::from_secs(3)).await;
     assert_eq!(a.status().devices.len(), 2);
 }
@@ -353,10 +586,9 @@ fn refused(m: Msg) -> Code {
 #[tokio::test]
 async fn accounts() {
     let net = Net::start(false).await;
-    let network = crypto::random::<32>();
     let s = net.say(signup(vec![1; 72])).await;
     let Msg::Session { token, id, .. } = s else { panic!("{s:?}") };
-    let me = node::new_state(net.url.clone(), EMAIL.into(), id, token, network.into(), "a".into());
+    let me = node::new_state(net.url.clone(), EMAIL.into(), id, token, &Vault::default(), "a".into());
     assert_eq!(refused(net.say(signup(vec![1; 72])).await), Code::Other, "one account on a private server");
     assert_eq!(refused(net.say(login(&[9; 32], None)).await), Code::Denied);
     assert_eq!(refused(net.say(Msg::Hello { token: vec![7; 32], watch: true }).await), Code::SignedOut);
@@ -375,8 +607,45 @@ async fn accounts() {
 
     let off = Msg::TwoFactor { auth: auth.clone(), secret: vec![], code: crypto::totp(&secret, step() + 1) };
     assert_eq!(net.ask(&me, off).await, Msg::Ok);
-    let change = Msg::Password { auth: auth.clone(), code: None, new_auth: vec![5; 32], sealed: vec![6; 72] };
-    assert_eq!(net.ask(&me, change).await, Msg::Ok);
+
+    // A new network key takes the password, and the vault it was made from. Devices it leaves out are signed out.
+    let Msg::Session { token, id, .. } = net.say(login(&auth, None)).await else { panic!() };
+    let other = node::new_state(net.url.clone(), EMAIL.into(), id, token, &Vault::default(), "b".into());
+    assert_eq!(refused(net.ask(&me, Msg::Remove { id: other.id }).await), Code::Other, "0.1.0 could");
+    let rekey = |was| {
+        let devices = vec![Kept { id: me.id, record: vec![7; 9], key: vec![8; 9] }, Kept { id: 1, record: vec![], key: vec![] }];
+        Msg::Rekey { was, sealed: vec![6; 72], auth: vec![5; 32], devices }
+    };
+    assert_eq!(refused(net.ask(&me, rekey(vec![1; 72])).await), Code::Denied);
+    let wrong = Msg::Unlock { auth: vec![9; 32], code: None };
+    let (_, answers) = net.ask_all(&me, vec![wrong, rekey(vec![1; 72]), unlock(), rekey(vec![2; 72])]).await;
+    assert_eq!(answers[2], Msg::Vault { sealed: vec![1; 72] });
+    assert_eq!([0, 1, 3].map(|i| refused(answers[i].clone())), [Code::Denied, Code::Denied, Code::Other]);
+    assert!(matches!(net.ask_all(&other, vec![]).await.0[..], [Msg::Ready { .. }]), "still signed in");
+    // Only the password makes room for a large request, and even that has an end.
+    let many =
+        || Msg::Rekey { was: vec![1; 72], sealed: vec![], auth: vec![], devices: vec![Kept { id: 1, record: vec![0; 9], key: vec![0; 9] }; 1001] };
+    assert_eq!(refused(net.ask_all(&me, vec![unlock(), many()]).await.1[1].clone()), Code::Other);
+    let mut link = connect(&net.url, &mut Vec::new()).await.unwrap();
+    link.send(Msg::Hello { token: me.token.clone(), watch: true }).await.unwrap();
+    while !matches!(link.next().await.unwrap(), Msg::Ready { .. }) {}
+    let _ = link.send(many()).await; // the server may hang up before all of it is sent
+    assert!(link.next().await.is_err());
+
+    assert_eq!(net.ask_all(&me, vec![unlock(), rekey(vec![1; 72])]).await.1[1], Msg::Ok);
+    assert_eq!(net.ask_all(&me, vec![]).await.0[0], Msg::NewKey { sealed: vec![8; 9] });
+    assert_eq!(refused(net.say(Msg::Hello { token: other.token, watch: true }).await), Code::SignedOut);
+
+    // A command that was connected while its device was removed can't go on.
+    let Msg::Session { token, id, .. } = net.say(login(&[5; 32], None)).await else { panic!() };
+    let mut link = connect(&net.url, &mut Vec::new()).await.unwrap();
+    link.send(Msg::Hello { token, watch: true }).await.unwrap();
+    while !matches!(link.next().await.unwrap(), Msg::Ready { .. }) {}
+    link.send(Msg::Remove { id }).await.unwrap();
+    assert_eq!(link.next().await.unwrap(), Msg::Ok);
+    link.send(Msg::Put { slot: 9, record: vec![1] }).await.unwrap();
+    assert_eq!(refused(link.next().await.unwrap()), Code::SignedOut);
+
     assert_eq!(refused(net.say(login(&auth, None)).await), Code::Denied);
     assert!(matches!(net.say(login(&[5; 32], None)).await, Msg::Session { sealed, .. } if sealed == [6; 72]));
 
@@ -615,7 +884,9 @@ async fn a_phone() {
     app.seen.lock().unwrap().refuse = false;
     app.start();
     phone.until("was back", |s| s.connected).await;
-    assert_eq!(net.ask(&nas.state, Msg::Remove { id: phone.state.id }).await, Msg::Ok);
+    let remove = riftdoor::account::Change::Remove("pocket");
+    let told = riftdoor::account::change_key(&nas.dir, password, remove, None, false).await.unwrap();
+    assert!(told.contains("no other device"), "{told}");
     // Not while an exit is chosen, though: without the tunnel its traffic would go out in the open.
     phone.until("was signed out", |s| s.note.contains("removed") && s.exit_problem.contains("blocked")).await;
     sleep(Duration::from_secs(1)).await;
@@ -763,8 +1034,8 @@ async fn real_interface() {
         ],
     };
     let net = Net::start(false).await;
-    let network = crypto::random::<32>();
-    let mut peer = net.device("peer", net.say(signup(crypto::seal(&keys().wrap, b"network", &network))).await, &network);
+    let vault = Vault::default();
+    let mut peer = net.device("peer", net.say(signup(vault.seal(&keys().wrap))).await, &vault);
     peer.state.offer_exit = true;
     peer.save();
     peer.until("was up", |s| s.ip.is_some()).await;
@@ -780,7 +1051,7 @@ async fn real_interface() {
     }
 
     let Msg::Session { token, id, .. } = net.say(login(&keys().auth, None)).await else { panic!() };
-    let state = node::new_state(net.url.clone(), EMAIL.into(), id, token, network.into(), "real".into());
+    let state = node::new_state(net.url.clone(), EMAIL.into(), id, token, &vault, "real".into());
     let mut real = Device { dir: net.dir.join("real"), state, nic: None, task: None };
     real.save();
     // As if the server had once been there, too.
@@ -870,7 +1141,7 @@ async fn real_interface() {
         until(true, if mac { "pfctl -a com.apple/riftdoor -s rules | grep 10.213" } else { "iptables -S INPUT | grep 10.213" }).await;
 
         // The other way around: this machine is the exit, and a real server on the internet has to answer through it.
-        let mut guest = net.device("guest", net.say(login(&keys().auth, None)).await, &network);
+        let mut guest = log_in(&net, "guest").await;
         guest.until("saw the exit-to-be", |s| s.ip.is_some() && s.devices.iter().any(|d| d.name == "real" && d.online)).await;
         let answered = async |guest: &Device, tries: usize| {
             let port = 0xd000 | u16::from_be_bytes(crypto::random()) >> 4;
@@ -923,11 +1194,11 @@ struct Rogue {
 }
 
 /// A device signed in to such a server.
-async fn rogue(name: &str, network: &[u8]) -> (Device, Rogue) {
+async fn rogue(name: &str, vault: &Vault) -> (Device, Rogue) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let dir = std::env::temp_dir().join(format!("riftdoor-test-{:016x}", u64::from_be_bytes(crypto::random())));
-    let state = node::new_state(url, EMAIL.into(), 1, vec![0; 32], network.into(), name.into());
+    let state = node::new_state(url, EMAIL.into(), 1, vec![0; 32], vault, name.into());
     let mut d = Device { dir, state, nic: None, task: None };
     d.save();
     d.start();
@@ -968,7 +1239,7 @@ impl Rogue {
 /// A server that says every address is taken would, without an end to it, get a device to the one it wants.
 #[tokio::test]
 async fn a_server_cant_walk_a_device_through_addresses() {
-    let (d, mut server) = rogue("victim", &crypto::random::<32>()).await;
+    let (d, mut server) = rogue("victim", &Vault::default()).await;
     server.say(Msg::Ready { udp: 1 }).await;
     let mut seen = std::collections::HashSet::from([server.put().await]);
     for _ in 0..300 {
@@ -983,11 +1254,11 @@ async fn a_server_cant_walk_a_device_through_addresses() {
 /// Whatever number the server gives another device.
 #[tokio::test]
 async fn the_exit_is_the_device_that_was_chosen() {
-    let network = crypto::random::<32>();
-    let (mut d, mut server) = rogue("laptop", &network).await;
+    let vault = Vault::default();
+    let (mut d, mut server) = rogue("laptop", &vault).await;
     let device = |name: &str, slot: u16| {
-        let r = serde_json::to_vec(&Record { name: name.into(), key: vec![slot as u8; 32], exit: true }).unwrap();
-        Msg::Peer { id: 7, slot, record: crypto::seal(&network, &proto::record_aad(7, slot), &r), online: true }
+        let r = serde_json::to_vec(&Record { name: name.into(), key: vec![slot as u8; 32], exit: true, proof: vec![] }).unwrap();
+        Msg::Peer { id: 7, slot, record: crypto::seal(&vault.network, &proto::record_aad(7, slot), &r), online: true }
     };
     server.say(device("home", 100)).await;
     server.say(Msg::Ready { udp: 1 }).await;
@@ -1028,11 +1299,11 @@ async fn an_exit_answers_for_the_internet_only() {
 /// Not even when the server takes the first one off the list before it shows the other.
 #[tokio::test]
 async fn an_address_stays_with_its_device() {
-    let network = crypto::random::<32>();
-    let (d, mut server) = rogue("laptop", &network).await;
+    let vault = Vault::default();
+    let (d, mut server) = rogue("laptop", &vault).await;
     let device = |id: u64, slot: u16, name: &str| {
-        let r = serde_json::to_vec(&Record { name: name.into(), key: crypto::random::<32>().to_vec(), exit: false }).unwrap();
-        Msg::Peer { id, slot, record: crypto::seal(&network, &proto::record_aad(id, slot), &r), online: true }
+        let r = serde_json::to_vec(&Record { name: name.into(), key: crypto::random::<32>().to_vec(), exit: false, proof: vec![] }).unwrap();
+        Msg::Peer { id, slot, record: crypto::seal(&vault.network, &proto::record_aad(id, slot), &r), online: true }
     };
     server.say(device(10, 100, "nas")).await;
     server.say(Msg::Ready { udp: 1 }).await;
