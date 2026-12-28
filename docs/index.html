@@ -42,7 +42,7 @@
 <section class="hero">
   <div>
     <h1>A door that opens into your own network, from anywhere</h1>
-    <p class="lead">Riftdoor joins your computers and servers into one private network, however far apart they are. It's a single 4&nbsp;MB program, everything it sends is encrypted against quantum computers too, and it's free for any number of devices.</p>
+    <p class="lead">Riftdoor joins your computers and servers into one private network, however far apart they are. It's a single 4&nbsp;MB program, everything it sends is encrypted against quantum computers too, and it's free for up to 1,000 devices.</p>
     <div class="command"><code id="install">curl -fsSL https://riftdoor.com/install | sh</code><button type="button" data-copy="install">Copy</button></div>
     <p class="small">It runs on Linux and on Macs from the command line today. Apps for iPhone, iPad and Android are being built on the same core, and Windows is next.</p>
   </div>
@@ -96,7 +96,7 @@
   </article>
   <article>
     <h2>Your traffic can leave through any device you trust</h2>
-    <p>Offer one device as an exit, pick it on another, and all of that one's internet traffic goes out through it, name lookups included. If the exit goes away, traffic waits instead of going out in the open.</p>
+    <p>Offer one device as an exit, pick it on another, and all of that one's internet traffic goes out through it, name lookups included. If the exit goes away, or Riftdoor stops, traffic waits instead of going out in the open.</p>
   </article>
   <article>
     <h2>Devices talk to each other directly whenever they can</h2>
@@ -106,7 +106,7 @@
 
 <section id="server">
   <h2>Use our cloud for free, or run the same program as your own server</h2>
-  <p>Riftdoor Cloud is free for everyone, with no limit on devices. If you'd rather not use it, the binary you already have is also the server, and it needs a few megabytes of memory:</p>
+  <p>Riftdoor Cloud is free for everyone, for up to 1,000 devices each. If you'd rather not use it, the binary you already have is also the server, and it needs a few megabytes of memory:</p>
   <div class="command"><code id="serve">docker run -d --name riftdoor -v riftdoor:/data -p 127.0.0.1:8080:8080 -p 7433:7433/udp ghcr.io/backmeupplz/riftdoor</code><button type="button" data-copy="serve">Copy</button></div>
   <p>Put HTTPS in front of it and add <code>--server https://vpn.example.com</code> when you sign up. The <a href="https://github.com/backmeupplz/riftdoor#run-the-server">README</a> has the details.</p>
 </section>
@@ -118,7 +118,7 @@
 
 <section id="privacy">
   <h2>What Riftdoor Cloud knows about you</h2>
-  <p>It stores your email address, a hash that checks your password, your network's sealed key, and one sealed entry per device. While you're connected it also sees your IP address and which of your devices use the relay, how much and when, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything at once.</p>
+  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), and for each device a sealed entry, its address in your network and a hash of what it signs in with. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything on the server at once, and backups of it expire later.</p>
 </section>
 </main>
 <footer>

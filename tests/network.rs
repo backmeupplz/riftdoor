@@ -10,11 +10,13 @@ use std::time::Duration;
 
 use riftdoor::crypto::{self, PasswordKeys};
 use riftdoor::link::connect;
-use riftdoor::proto::{self, Code, Frame, Msg};
+use riftdoor::proto::{self, Code, Frame, Msg, Record};
 use riftdoor::state::{self, State, Status};
 use riftdoor::{dns, node, phone, server, tun::Tun};
 use serde_json::{Value, json};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixDatagram;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -106,6 +108,11 @@ impl Device {
             sleep(Duration::from_millis(100)).await;
         }
         panic!("{}: never {what}: {:?}", self.state.name, self.status());
+    }
+
+    fn key(&self) -> crypto::Key {
+        let key = <crypto::Key>::try_from(&self.state.key[..]).unwrap();
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(key)).to_bytes()
     }
 
     fn ip(&self) -> Ipv4Addr {
@@ -209,7 +216,7 @@ async fn an_exit_carries_internet_traffic_for_its_own_network_only() {
     b.state.offer_exit = true;
     b.save();
     a.until("was offered an exit", |s| s.devices.iter().any(|d| d.exit)).await;
-    a.state.exit = Some(b.state.id);
+    a.state.exit = Some(b.key());
     a.save();
     a.until("used it", |s| s.devices.iter().any(|d| d.using_exit)).await;
     let mut got = None;
@@ -227,6 +234,37 @@ async fn an_exit_carries_internet_traffic_for_its_own_network_only() {
     // The exit may answer for the internet, but not for another device.
     b.send(Ipv4Addr::new(10, 213, 9, 9), a.ip(), b"forged").await;
     assert_eq!(a.receive(Duration::from_secs(1)).await, None);
+    // It leads to the internet, not to what is near it.
+    a.send(a.ip(), Ipv4Addr::new(169, 254, 169, 254), b"secrets?").await;
+    a.send(a.ip(), Ipv4Addr::new(192, 168, 1, 1), b"router?").await;
+    assert_eq!(b.receive(Duration::from_secs(1)).await, None);
+    // Nobody else can turn an exit off, not even by signing the device out.
+    assert_eq!(net.ask(&b.state, Msg::Remove { id: a.state.id }).await, Msg::Ok);
+    a.until("was signed out", |s| s.note.contains("removed")).await;
+    a.until("still held traffic back", |s| s.exit_problem.contains("blocked")).await;
+}
+
+#[tokio::test]
+async fn an_address_and_a_key_belong_to_one_device() {
+    let net = Net::start(false).await;
+    let (a, b, _c) = three(&net).await;
+    // Two devices of one account, as a dishonest server could arrange them: the second one has b's key.
+    let Msg::Session { token, id, .. } = net.say(login(&keys().auth, None)).await else { panic!() };
+    let state = State { id, token, name: "b".into(), ..b.state.clone() };
+    let mut twin = Device { dir: net.dir.join("twin"), state, nic: None, task: None };
+    twin.save();
+    twin.start();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(a.status().devices.iter().map(|d| d.id).filter(|i| *i == id || *i == b.state.id).collect::<Vec<_>>(), [b.state.id]);
+    // An address is kept over restarts, whatever the server says.
+    assert_eq!(state::memory(&b.dir).slot.map(riftdoor::tun::ip), b.status().ip);
+
+    // A device that takes another's name gets neither that name nor the other's traffic.
+    let mut d = net.device("d", net.say(login(&keys().auth, None)).await, &a.state.network);
+    a.until("saw d", |s| s.devices.iter().any(|d| d.name == "d")).await;
+    d.state.name = "b".into();
+    d.save();
+    a.until("told the two apart", |s| s.devices.iter().filter(|d| d.name.starts_with("b--")).count() == 2).await;
 }
 
 #[tokio::test]
@@ -537,6 +575,12 @@ async fn a_phone() {
     app.start();
     phone.until("was back", |s| s.connected).await;
     assert_eq!(net.ask(&nas.state, Msg::Remove { id: phone.state.id }).await, Msg::Ok);
+    // Not while an exit is chosen, though: without the tunnel its traffic would go out in the open.
+    phone.until("was signed out", |s| s.note.contains("removed") && s.exit_problem.contains("blocked")).await;
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(app.seen.lock().unwrap().stopped, None);
+    assert_eq!(app.call(json!({"do": "exit", "name": null})).await, json!({"ok": null}));
+    unsafe { phone::riftdoor_changed(app.running) };
     assert!(app.until(|s| s.stopped.take()).await.contains("removed"));
     app.stop();
     assert_eq!(app.call(json!({"do": "log_out"})).await, json!({"ok": null}));
@@ -595,34 +639,201 @@ async fn the_real_interface() {
     let mut peer = net.device("peer", net.say(signup(crypto::seal(&keys().wrap, b"network", &network))).await, &network);
     peer.state.offer_exit = true;
     peer.save();
-    peer.until("was up", |s| s.ip == Some(Ipv4Addr::new(10, 213, 0, 1))).await;
+    peer.until("was up", |s| s.ip.is_some()).await;
     tokio::spawn(answer_pings(peer.nic.take().unwrap()));
 
     let Msg::Session { token, id, .. } = net.say(login(&keys().auth, None)).await else { panic!() };
     let state = node::new_state(net.url.clone(), EMAIL.into(), id, token, network.into(), "real".into());
     let mut real = Device { dir: net.dir.join("real"), state, nic: None, task: None };
     real.save();
+    // As if the server had once been there, too.
+    state::remember(&real.dir, &state::Memory { servers: vec!["1.0.0.1:443".parse().unwrap()], ..Default::default() }).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (dir, tun) = (real.dir.clone(), Tun::create().unwrap());
     let running = tokio::spawn(async move { node::run(dir, tun, async { drop(stopped.await) }).await.unwrap() });
-    works("ping -c1 10.213.0.1").await;
     works("ping -c1 peer.rift").await;
+    works("curl -sko /dev/null -m5 https://1.1.1.1").await;
 
     // 203.0.113.0/24 is for documentation: nothing on the internet answers there, so only the exit can.
     assert!(!output("ping -c1 -t2 203.0.113.9").await.0);
-    real.state.exit = Some(peer.state.id);
+    real.state.exit = Some(peer.key());
     real.save();
     works("ping -c1 203.0.113.9").await;
     works(if cfg!(target_os = "macos") { "scutil --dns | grep 9.9.9.9" } else { "(resolvectl dns; cat /etc/resolv.conf) | grep 9.9.9.9" }).await;
     sleep(Duration::from_secs(8)).await; // the server's connection has been made anew by now
     works("ping -c1 203.0.113.9").await;
+    // The peer answers nothing but pings, so whatever this reaches, it reached in the open: by a narrower route, as a
+    // hostile network hands out, or after Riftdoor is gone.
+    let around = if cfg!(target_os = "macos") {
+        "route -n add -host 1.1.1.1 $(route -n get default | awk '/gateway/ {print $2}')"
+    } else {
+        "ip route add 1.1.1.1 $(ip route show default | head -1 | cut -d' ' -f2-5)"
+    };
+    works(around).await;
+    if cfg!(target_os = "macos") {
+        works("curl -sko /dev/null -m5 --interface $(route -n get default | awk '/interface/ {print $2}') https://1.0.0.1").await;
+        works("! sudo -u nobody curl -sko /dev/null -m5 --interface $(route -n get default | awk '/interface/ {print $2}') https://1.0.0.1").await;
+    }
+    let open = "curl -sko /dev/null -m5 https://1.1.1.1";
+    assert!(!output(open).await.0, "a narrower route led around the exit");
+    stop.send(()).unwrap();
+    running.await.unwrap();
+    assert!(!output(open).await.0, "traffic went out in the open when Riftdoor stopped");
+    riftdoor::tun::leave_exit().unwrap();
+    works(open).await;
+    works(if cfg!(target_os = "macos") { "route -n delete -host 1.1.1.1" } else { "ip route del 1.1.1.1" }).await;
+    works(open).await;
+
     real.state.exit = None;
     real.save();
-    works("! ping -c1 -t2 203.0.113.9").await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (dir, tun) = (real.dir.clone(), Tun::create().unwrap());
+    let running = tokio::spawn(async move { node::run(dir, tun, async { drop(stopped.await) }).await.unwrap() });
     works("ping -c1 peer.rift").await;
-
+    works("! ping -c1 -t2 203.0.113.9").await;
+    works(open).await;
+    // What keeps other networks from our addresses comes back too, with no exit in use.
+    let mac = cfg!(target_os = "macos");
+    works(if mac { "pfctl -a com.apple/riftdoor -F all" } else { "iptables -F INPUT" }).await;
+    works(if mac { "pfctl -a com.apple/riftdoor -s rules | grep 10.213" } else { "iptables -S INPUT | grep 10.213" }).await;
     stop.send(()).unwrap();
     running.await.unwrap();
     works("! grep rift /etc/hosts").await;
     works("! (scutil --dns; cat /etc/resolv.conf) 2>/dev/null | grep 9.9.9.9").await;
+}
+
+// ---- A dishonest server ----
+
+/// A server that is nothing but a socket, saying whatever a dishonest one might.
+struct Rogue {
+    listener: tokio::net::TcpListener,
+    r: BufReader<OwnedReadHalf>,
+    w: OwnedWriteHalf,
+}
+
+/// A device signed in to such a server.
+async fn rogue(name: &str, network: &[u8]) -> (Device, Rogue) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let dir = std::env::temp_dir().join(format!("riftdoor-test-{:016x}", u64::from_be_bytes(crypto::random())));
+    let state = node::new_state(url, EMAIL.into(), 1, vec![0; 32], network.into(), name.into());
+    let mut d = Device { dir, state, nic: None, task: None };
+    d.save();
+    d.start();
+    let (r, w) = accept(&listener).await;
+    (d, Rogue { listener, r, w })
+}
+
+async fn accept(listener: &tokio::net::TcpListener) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+    let (s, _) = listener.accept().await.unwrap();
+    let (r, mut w) = s.into_split();
+    let mut r = BufReader::new(r);
+    proto::read_head(&mut r).await.unwrap();
+    w.write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n").await.unwrap();
+    assert!(matches!(proto::read(&mut r).await.unwrap(), Frame::Msg(Msg::Hello { .. })));
+    (r, w)
+}
+
+impl Rogue {
+    /// The device connects again, as it does when it turns an exit on, or when the server hangs up.
+    async fn again(&mut self) {
+        (self.r, self.w) = accept(&self.listener).await;
+    }
+
+    async fn say(&mut self, m: Msg) {
+        proto::write(&mut self.w, &Frame::Msg(m)).await.unwrap();
+    }
+
+    /// The address the device asks for next.
+    async fn put(&mut self) -> u16 {
+        loop {
+            if let Frame::Msg(Msg::Put { slot, .. }) = proto::read(&mut self.r).await.unwrap() {
+                return slot;
+            }
+        }
+    }
+}
+
+/// A server that says every address is taken would, without an end to it, get a device to the one it wants.
+#[tokio::test]
+async fn a_server_cant_walk_a_device_through_addresses() {
+    let (d, mut server) = rogue("victim", &crypto::random::<32>()).await;
+    server.say(Msg::Ready { udp: 1 }).await;
+    let mut seen = std::collections::HashSet::from([server.put().await]);
+    for _ in 0..300 {
+        server.say(Msg::Error { code: Code::SlotTaken, text: String::new() }).await;
+        seen.extend(timeout(Duration::from_millis(if seen.len() < 8 { 2000 } else { 5 }), server.put()).await);
+    }
+    assert_eq!(seen.len(), 8);
+    d.until("said so", |s| s.note.contains("taken")).await;
+    let _ = std::fs::remove_dir_all(&d.dir);
+}
+
+/// Whatever number the server gives another device.
+#[tokio::test]
+async fn the_exit_is_the_device_that_was_chosen() {
+    let network = crypto::random::<32>();
+    let (mut d, mut server) = rogue("laptop", &network).await;
+    let device = |name: &str, slot: u16| {
+        let r = serde_json::to_vec(&Record { name: name.into(), key: vec![slot as u8; 32], exit: true }).unwrap();
+        Msg::Peer { id: 7, slot, record: crypto::seal(&network, &proto::record_aad(7, slot), &r), online: true }
+    };
+    server.say(device("home", 100)).await;
+    server.say(Msg::Ready { udp: 1 }).await;
+    d.until("saw home", |s| s.devices.iter().any(|x| x.name == "home" && x.exit)).await;
+    d.state.exit = Some(d.status().devices[0].key);
+    d.save();
+    server.again().await;
+    server.say(device("home", 100)).await;
+    server.say(Msg::Ready { udp: 1 }).await;
+    d.until("used home", |s| s.connected && s.devices.iter().any(|x| x.name == "home" && x.using_exit)).await;
+    server.say(device("vps", 200)).await;
+    sleep(Duration::from_secs(2)).await;
+    let s = d.status();
+    let _ = std::fs::remove_dir_all(&d.dir);
+    assert!(!s.devices.iter().any(|x| x.name == "vps" && x.using_exit), "the exit is now another device: {:?}", s.devices);
+}
+
+/// An exit answers for the internet: not for this machine itself, its local network or anything else that isn't.
+#[tokio::test]
+async fn an_exit_answers_for_the_internet_only() {
+    let net = Net::start(false).await;
+    let (mut a, mut b, _c) = three(&net).await;
+    b.state.offer_exit = true;
+    b.save();
+    a.until("was offered an exit", |s| s.devices.iter().any(|d| d.exit)).await;
+    a.state.exit = Some(b.key());
+    a.save();
+    a.until("used it", |s| s.devices.iter().any(|d| d.using_exit)).await;
+    b.reaches(&a).await;
+    let mut got = Vec::new();
+    for src in ["127.0.0.1", "192.168.1.1", "169.254.169.254", "100.100.1.1", "224.0.0.251", "255.255.255.255", "0.0.0.0"] {
+        b.send(src.parse().unwrap(), a.ip(), b"spoofed").await;
+        got.extend(a.receive(Duration::from_millis(500)).await.map(|(from, _)| from));
+    }
+    assert!(got.is_empty(), "the exit's packets were taken as coming from {got:?}");
+}
+
+/// Not even when the server takes the first one off the list before it shows the other.
+#[tokio::test]
+async fn an_address_stays_with_its_device() {
+    let network = crypto::random::<32>();
+    let (d, mut server) = rogue("laptop", &network).await;
+    let device = |id: u64, slot: u16, name: &str| {
+        let r = serde_json::to_vec(&Record { name: name.into(), key: crypto::random::<32>().to_vec(), exit: false }).unwrap();
+        Msg::Peer { id, slot, record: crypto::seal(&network, &proto::record_aad(id, slot), &r), online: true }
+    };
+    server.say(device(10, 100, "nas")).await;
+    server.say(Msg::Ready { udp: 1 }).await;
+    d.until("saw the nas", |s| s.devices.iter().any(|x| x.name == "nas")).await;
+    drop((server.r, server.w));
+    (server.r, server.w) = accept(&server.listener).await;
+    server.say(device(11, 100, "phone")).await;
+    // Names that two devices want lead to the first address, so nobody may have it.
+    server.say(device(12, 0, "nobody")).await;
+    server.say(Msg::Ready { udp: 1 }).await;
+    sleep(Duration::from_secs(2)).await;
+    let s = d.status();
+    let _ = std::fs::remove_dir_all(&d.dir);
+    assert!(s.devices.is_empty() && s.strangers == [11, 12], "10.213.0.100 was the nas, and now is: {:?}", s.devices);
 }

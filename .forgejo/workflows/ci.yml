@@ -17,7 +17,8 @@ env:
 # Docker and root: .github/workflows/e2e.yml.
 jobs:
   # Our own pushes and pull requests, on a checkout, toolchain and target/ kept on the runner, so cargo only rebuilds what
-  # changed. Outsiders' pull requests and Renovate's never run on the Mac.
+  # changed. Outsiders' pull requests and Renovate's don't run on the Mac, as long as they leave this file alone: read its
+  # diff before approving a run.
   mac:
     if: github.event_name != 'pull_request' || contains(fromJSON('["backmeupplz","radiant"]'), github.event.pull_request.user.login)
     runs-on: macos-latest

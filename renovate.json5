@@ -1,9 +1,9 @@
-// On top of the global config in backmeupplz/renovate. Only the Dockerfile's base images merge themselves: a dependency's
-// code reaches the Mac runner and the release build only after someone has reviewed it.
+// On top of the global config in backmeupplz/renovate. Nothing merges itself: main is what Riftdoor Cloud runs, and its
+// code and base images reach that, the Mac runner and the release build only after someone has reviewed them.
 {
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   automerge: false,
   lockFileMaintenance: { automerge: false },
   vulnerabilityAlerts: { automerge: false },
-  packageRules: [{ matchManagers: ['dockerfile'], automerge: true }],
+  packageRules: [{ matchPackageNames: ['*'], automerge: false }],
 }

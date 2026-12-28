@@ -23,12 +23,15 @@ extern "C" {
  *       extension on iOS doesn't have: call it from the app.
  *   {"do": "status"}
  *       {"email": ..., "server": ..., "status": {"connected": true, "name": ..., "ip": ..., "note": "", "devices":
- *       [{"name", "ip", "online", "exit", "using_exit", "path", "sent", "received"}, ...]}}, with "email" null while
+ *       [{"name", "ip", "online", "exit", "using_exit", "path", "sent", "received"}, ...], "exit_problem": why no
+ *       traffic goes through the exit that was chosen, "network": the same on every device or the server is lying,
+ *       "strangers": [ids of devices that aren't part of this network]}}, with "email" null while
  *       signed out and "status" null before the first start. Only reads files, and is current to about 3 seconds while
  *       traffic flows. If the system killed the tunnel it still says "connected", so ask the system whether it runs.
  *   {"do": "exit", "name": "nas"}     sends all internet traffic through that device; null for none
  *   {"do": "name", "name": "phone"}   renames this phone
- *   {"do": "log_out"}                 removes this phone from the account
+ *   {"do": "log_out"}                 removes this phone from the account, and the account from this phone even if the
+ *       server can't be reached. Then the answer is why it didn't confirm: remove the phone from another device too.
  *   {"do": "delete_account", "password": "...", "code": "..."}      takes 64 MB too
  *
  * and the answer {"ok": ...}, or {"error": "for people", "code": "need_code"}, with "code" one of
@@ -63,7 +66,9 @@ typedef struct riftdoor riftdoor;
  * own resolvers to riftdoor_moved. Riftdoor's own connections must stay outside the tunnel: they do on Apple's systems,
  * and on Android after addDisallowedApplication() with the app's own package.
  *
- * `stopped` is called if the tunnel ends by itself, with why: this phone was removed from the account, say. The handle still has to go to riftdoor_stop.
+ * `stopped` is called if the tunnel ends by itself, with why: this phone was removed from the account, say. The handle
+ * still has to go to riftdoor_stop. With an exit chosen a removed phone keeps its tunnel, since its traffic would go out
+ * in the open without it. "exit_problem" and "note" say so, and it ends once the exit is turned off.
  *
  * Both get `context`, and a string that is only there until they return, so copy what is needed later. They are called
  * on Riftdoor's thread. In JNI, attach it to the virtual machine for the length of the call. Neither may call

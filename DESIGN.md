@@ -9,37 +9,62 @@ Your devices, and your password. The server, the networks in between and whoever
 ## Keys
 
 - **Network key**: 32 random bytes made at signup. Every device of the account has it; the server only has it sealed. It proves that something comes from one of your devices.
-- **Password**: Argon2id (64 MiB, 3 passes, salted with the email address) turns it into two unrelated keys on the device. `auth` logs in, and the server stores a salted hash of it. `wrap` seals the network key, and never leaves the device.
+- **Password**: Argon2id (64 MiB, 3 passes, salted with the server's host and the email address) turns it into two unrelated keys on the device. `auth` logs in to that one server, which stores a salted hash of it. `wrap` seals the network key, and never leaves the device.
 - **Device key**: each device's own X25519 key for WireGuard. The private half never leaves it.
-- **Pair key**: the preshared key of each pair's WireGuard tunnel, from HKDF over the network key and a fresh ML-KEM-768 exchange. A pair makes a new one when either device restarts and every hour it is in use.
+- **Pair key**: the preshared key of each pair's WireGuard tunnel, from HKDF over the network key and a fresh ML-KEM-768 exchange. A pair makes a new one when either device restarts and every hour it is in use, as long as the server passes the exchange on.
+- **Message key**: seals what a pair of devices says outside WireGuard, from HKDF over the network key and the X25519 of their device keys. No other device has it.
 
 ## What protects what
 
-**Traffic** is WireGuard ([boringtun](https://github.com/cloudflare/boringtun)), whether it goes directly or through the server. WireGuard's own key exchange is X25519, which a quantum computer would break, but its preshared key goes into every session key. So opening a recording takes both a broken X25519 and that hour's ML-KEM secret, which both ends have thrown away. Stealing the network key later doesn't help.
+**Traffic** is WireGuard ([boringtun](https://github.com/cloudflare/boringtun)), whether it goes directly or through the server. WireGuard's own key exchange is X25519, which a quantum computer would break, but its preshared key goes into every session key. So opening a recording takes both a broken X25519 and that exchange's ML-KEM secret, which both ends drop when they make the next one. Stealing the network key later doesn't help.
 
-**Who is on the other end** is proven twice: by the device's X25519 key, and by the network key inside the preshared key. The second one holds against a quantum computer too.
+**Who is on the other end** is proven by the device's X25519 key. The network key inside the preshared key proves on top of that, even against a quantum computer, that it is a device this account has or had.
 
-**The device list** comes from the server, but each device's entry (its name, WireGuard key and whether it offers an exit) is sealed with the network key and bound to its id and address. The server can't read, change, swap or invent entries.
+**The device list** comes from the server, but each device's entry (its name, WireGuard key and whether it offers an exit) is sealed with the network key and bound to its id and address. The server can't read, change or invent entries. Each device picks its own address, at random, and keeps it. If the server says that address is taken, the device picks another, but only seven times until it is signed in anew, so the server can't wait for the one it wants. Each of the others remembers, for as long as it is signed in, whose key it first saw at an address, and refuses any other there, even after the first device is gone. Of two devices with the same name neither gets it, and the bare name leads nowhere. So nothing is delivered to one device in place of another.
 
-**Setting up a direct path** happens in messages sealed with the network key, bound to their sender and receiver. Addresses are used only after a sealed ping to them came back.
+**Setting up a direct path** happens in messages sealed with the pair's message key, bound to their sender and receiver. Addresses are used only after a sealed ping to them came back, and are dropped for the relay when traffic sent there gets no answer.
+
+**An exit** takes all internet traffic, or it goes nowhere, from the moment it is chosen until `riftdoor exit off`. It is remembered by its key, so the server can't put another device in its place. That holds while the exit or the server is away, when Riftdoor stops or crashes, and when another device or the server signs this one out. The routes and firewall rules that block traffic outlive the process, and are checked every five seconds. Around the exit go only Riftdoor's own packets and private addresses on the local network, IPv6's (`fe80::/10` and `fc00::/7`) among them, but no lookups on port 53. On a Mac so do local multicast and broadcast, and root's TCP connections to the addresses, up to eight, where the Riftdoor server has answered. Public addresses always go through, because a hostile network can hand out routes for those. If any of this can't be set up, `riftdoor exit` fails and `riftdoor status` says so.
+
+**Being an exit** gives your other devices the internet, not the machine's own local network, and lets in only answers.
 
 **The connection to the server** is TLS 1.3 with X25519MLKEM768 as the only key exchange offered, so a server without it is refused rather than used with less. The certificate itself is classical, as all public ones are today: forging one needs a quantum computer at the time of the attack, and would gain what the server already has.
 
-**Inside the network**, a packet is accepted only from the address of the device that sent it, or from the internet if that device is the exit in use. A device forwards nothing unless it offers an exit.
+**Inside the network**, a packet is accepted only from the address of the device that sent it, or from a public internet address if that device is the exit in use. Riftdoor forwards nothing unless the device offers an exit. The device's address can't be reached or used from any other network it is on (on Linux this needs iptables or nft). That is checked every five seconds too, and `riftdoor status` warns when it can't be set up. It doesn't cover what runs on the device itself: containers and virtual machines whose traffic it translates use its address, as its programs do.
+
+**On the device**, only root can read the keys. The service runs with the two capabilities it needs on Linux, and from a file that only root can change. `status.json` is readable by every user of the machine: it has device names, their public keys, their addresses in the network and how much they send, but not where they are.
+
+## What the server holds against its users
+
+Accounts don't trust each other, and anyone can make one. Every request and relayed packet is checked against the device it comes from at that moment, so a removed device or a deleted account loses its open connections too. Account and device ids are random and never used again.
+
+Wrong passwords are counted by the network they come from, not by account, so nobody can lock an owner out, and an email address without an account gets the same answer as a wrong password. Wrong two-factor codes count by account, since they take the right password: ten an hour. Signing up does tell whether an address already has an account.
+
+Everything has a limit: 1,000 devices in an account, 10,000 connections and 500 from one network, 32 MB waiting for an account's slow devices and 1 GB for everyone's, 20 seconds to take a frame, 2 minutes to sign in. A device that signs in and never comes up is forgotten after an hour, or when the password changes, and one that comes up without the network key shows as a warning in `riftdoor status`.
+
+A copy of the database has email addresses, sealed records and network keys, and hashes of tokens and passwords. Two-factor keys are in it sealed with the password's `auth`.
+
+## Releases
+
+CI builds a release and can't sign it. The key that the installer checks is only on a maintainer's side (`packaging/sign.sh`), and only the owner can push to `main` or push `v*` tags. The installer refuses to replace a version with an older one, but on a new machine it can't tell that a newer one exists.
 
 **Names on a phone** are answered inside the tunnel, at two addresses that no device takes (10.213.255.254 and .253) and that only the phone itself can ask. A question about a `.rift` name never leaves the phone, whether there is such a device or not. Android sends us every other question too. Those go unchanged to the resolvers the network gave the phone, or through the exit while one is in use. If that exit is away, they wait like all other traffic.
 
 ## What the server sees
 
-Email addresses, IP addresses, how many devices you have and when they're online, which of them talk through the relay, how much and when, and each device's place in 10.213.0.0/16. Not names, keys, contents, or anything about traffic that goes directly.
+Email addresses, IP addresses, how many devices you have and when they're online, which of them talk to each other and when, how much of that goes through the relay, and each device's place in 10.213.0.0/16. Not names, keys, contents, or how much goes directly.
 
 ## Known limits
 
 - The server can try to guess a password against its hash or the sealed network key, at Argon2id's price for each guess. The 12-character minimum is there for this, and a password manager is better.
-- A removed device still knows the network key. The server stops serving it at once and the others drop its tunnels, but a removed device *and* a dishonest server together could rejoin. Changing the password doesn't change the network key. Until rotation exists, the way out is a new account.
-- The server can hide a change (show a device as it was before, or not announce a removal), delay or drop messages, and disconnect you.
+- A removed device still knows the network key. The server stops serving it at once and the others drop its tunnels, but a removed device *and* a dishonest server together could rejoin. Changing the password doesn't change the network key. Until rotation exists, the way out is a new account with a new password. `riftdoor status` shows a fingerprint of the network key, which must be the same on all your devices and different after that.
+- The server can hide a change (show a device as it was before, or not announce a removal), delay or drop messages, and disconnect you. By dropping them, or playing old ones again, it can also keep a pair on its last key. A removed device that works with the server can use up addresses in the others' memory, until they are signed in anew.
+- Keys that are no longer used are dropped, but not wiped from memory everywhere: boringtun keeps the preshared key in plain memory.
 - Through an exit, DNS goes to 9.9.9.9 and 1.1.1.1, unencrypted from the exit on.
-- With an exit chosen, traffic goes out normally between Riftdoor's start and the first connection to the exit. On a phone that is every time the tunnel starts, also after the system has killed it.
+- With an exit chosen, a Mac's traffic goes out normally between its start and Riftdoor's, and a phone's whenever the tunnel isn't up: before the app starts it, and after the system has killed it. Android's "Block connections without VPN" closes that gap. On Linux with systemd, Riftdoor blocks it before the network comes up. If something else removes the rules (on a Mac, `riftdoor exit off` with an exit in use does for a second), some five seconds pass before they're back. A rule that another program puts before ours, and that lets more in, isn't noticed.
+- A machine that offers an exit forwards packets for its local network as well, as any router does, unless its firewall says otherwise. Forwarding is turned off again with the offer, except where containers or virtual machines came to need it.
+- An exit blocks other VPNs, Tailscale included, while it's in use.
+- Names are in the hosts file only while Riftdoor runs. One that isn't there, such as a removed device's, is looked up like any other, so the DNS server sees it and can answer it.
 - On Android, "Private DNS" with a provider's name sends every question to that provider, `.rift` names included, and they don't resolve. With the automatic setting they do, but questions that Android would have encrypted to a resolver that can do that go to it in the open, since we speak plain DNS.
 - A phone resolves names over UDP only, so an answer that doesn't fit one packet is lost. Addresses fit.
 - A phone's system may suspend it while it sleeps. The others then see it as offline until it wakes.
@@ -51,7 +76,7 @@ Email addresses, IP addresses, how many devices you have and when they're online
 - **Rust**, because the same small static binary has to run on a phone, a router and a server.
 - **WireGuard** rather than a protocol of our own: the part that carries traffic is the part to reinvent last.
 - **One connection to the server** does everything: login, the device list, setting up paths and the relay. It is an HTTP request that upgrades to our own frames, so it works behind any proxy and on any network that allows the web. One UDP port tells devices their public address.
-- **Commands and the running device talk through two files**: commands write `state.json`, the device writes `status.json`. There is no socket and no local API to secure.
+- **Commands and the running device talk through two files**: commands write `state.json`, the device writes `status.json` (and keeps its own address, the others' and the server's in `memory.json`). There is no socket and no local API to secure.
 - **Names go in the hosts file.** It needs no DNS server and works offline. Phones have none, hence the small resolver above.
 - **A phone's system owns the address, routes and DNS**, so the library works them out and the app only applies them. What keeps traffic from leaking, such as IPv6 going into the tunnel with an exit in use, is then decided in one place for every system.
 - **Nothing runs while nothing is in use.** A device looks after its tunnels twice a second while there is traffic. Two minutes after the last of it, a computer goes down to a look at its files and its network addresses, once a second at most. A phone doesn't even do that, since its app says when something changed: about ten minutes later, when the last tunnel has expired, all that is left is one small message to the server every 45 seconds.

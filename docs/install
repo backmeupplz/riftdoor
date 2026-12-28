@@ -4,8 +4,8 @@
 set -eu
 
 repo=backmeupplz/riftdoor
-# The release key: SHA256SUMS must carry its signature, so replacing a release's files isn't enough to change what this
-# installs.
+# The release key: SHA256SUMS must carry its signature, so whoever replaces a release's files can only offer an older
+# release, and an update to one of those is refused.
 key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIB+dsBtwksLkxkIk8xB+54L2QUkQ8yYXLb5zE4jYMR/m'
 case "$(uname -s)/$(uname -m)" in
   Darwin/arm64) target=aarch64-apple-darwin ;;
@@ -42,6 +42,12 @@ got="$($sum "$tmp/riftdoor-$target.tar.gz" | cut -d' ' -f1)"
   exit 1
 }
 tar -xzf "$tmp/riftdoor-$target.tar.gz" -C "$tmp" riftdoor
+new="$("$tmp/riftdoor" version | cut -d' ' -f2)"
+old="$("$dir/riftdoor" version 2>/dev/null | cut -d' ' -f2)" || old=
+if [ -n "$old" ] && [ "$(printf '%s\n' "$old" "$new" | sort -V | tail -n 1)" != "$new" ]; then
+  echo "The release offered is $new, but $dir/riftdoor is already $old, so nothing was installed. To go back anyway, delete it first." >&2
+  exit 1
+fi
 
 sudo=
 if [ "$(id -u)" != 0 ] && ! { mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; }; then

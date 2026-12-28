@@ -1,9 +1,10 @@
-//! The network interface, and everything done to the machine around it: address, routes, names and DNS. All of it is
-//! undone when the `Tun` is dropped. On a phone the system does it, and only gets told what.
+//! The network interface, and everything done to the machine around it: address, routes, firewall, names and DNS. All of
+//! it is undone when the `Tun` is dropped, except what keeps traffic from leaving in the open while an exit is chosen. On
+//! a phone the system does it, and only gets told what.
 #![cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 
@@ -13,20 +14,37 @@ use tokio::io::unix::AsyncFd;
 use crate::Result;
 
 /// Everyone's devices live in 10.213.0.0/16. Not 100.64.0.0/10, so Riftdoor and Tailscale can run side by side.
-pub const NET: [u8; 2] = [10, 213];
+const NET: &str = "10.213.0.0/16";
 pub const MTU: usize = 1280;
 /// The resolvers used through an exit, so lookups don't stay on the local network.
 pub const DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(1, 1, 1, 1)];
 
 pub fn ip(slot: u16) -> Ipv4Addr {
     let [a, b] = slot.to_be_bytes();
-    Ipv4Addr::new(NET[0], NET[1], a, b)
+    Ipv4Addr::new(10, 213, a, b)
 }
 
 /// The slot behind one of our addresses.
 pub fn slot(ip: Ipv4Addr) -> Option<u16> {
     let [a, b, c, d] = ip.octets();
-    ([a, b] == NET).then(|| u16::from_be_bytes([c, d]))
+    ([a, b] == [10, 213]).then(|| u16::from_be_bytes([c, d]))
+}
+
+/// Whether a device may have it. Not the first, where names that two devices want lead, nor the last, where a phone's system
+/// sends its DNS questions.
+pub fn for_devices(slot: u16) -> bool {
+    (1..crate::dns::SLOTS[1]).contains(&slot)
+}
+
+/// What the system has been asked for.
+#[derive(Clone, Default)]
+struct Want {
+    address: Option<Ipv4Addr>,
+    offering: bool,
+    using: bool,
+    /// Our own ways out while an exit is in use: the UDP socket's port, and the server's addresses.
+    port: u16,
+    servers: Vec<SocketAddr>,
 }
 
 /// What a phone's system is to set up. The include/riftdoor.h that apps are written against explains each.
@@ -42,7 +60,7 @@ pub struct Settings {
 impl Settings {
     fn new(ip: Ipv4Addr, exit: bool) -> Settings {
         let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let (ip, net) = (format!("{ip}/32"), format!("{}.{}.0.0/16", NET[0], NET[1]));
+        let (ip, net) = (format!("{ip}/32"), NET.to_string());
         // With an exit, IPv6 comes into the tunnel too, where it ends, so it can't leak. It needs an address for that.
         let (addresses, routes) = if exit { (list(&[&ip, "fd72:6966:7464::1/128"]), list(&["0.0.0.0/0", "::/0"])) } else { (vec![ip], vec![net]) };
         let match_domains = list(&[if exit { "" } else { "rift" }]);
@@ -61,9 +79,7 @@ pub struct Tun {
     phone: Option<Configure>,
     /// Apple's systems put a 4-byte address family in front of every packet.
     header: bool,
-    address: Option<Ipv4Addr>,
-    offering: bool,
-    using: bool,
+    want: Want,
 }
 
 impl Tun {
@@ -72,20 +88,17 @@ impl Tun {
             Some(libc::EPERM | libc::EACCES) => "making a network interface needs root: run this with sudo".to_string(),
             _ => format!("can't make a network interface: {e}"),
         })?;
-        // Leftovers of a run that was killed.
-        sys::use_exit(&name, false);
-        sys::offer_exit(&name, false).ok();
         Self::from_fd(fd, Some(name))
     }
 
     pub fn from_fd(fd: OwnedFd, name: Option<String>) -> Result<Tun> {
-        let mut t = Tun { fd: None, name, phone: None, header: false, address: None, offering: false, using: false };
+        let mut t = Tun { fd: None, name, phone: None, header: false, want: Want::default() };
         t.take(fd)?;
         Ok(t)
     }
 
     pub fn phone(configure: Configure) -> Tun {
-        Tun { fd: None, name: None, phone: Some(configure), header: false, address: None, offering: false, using: false }
+        Tun { fd: None, name: None, phone: Some(configure), header: false, want: Want::default() }
     }
 
     fn take(&mut self, fd: OwnedFd) -> Result<()> {
@@ -137,19 +150,24 @@ impl Tun {
 
     pub fn set_address(&mut self, ip: Ipv4Addr) -> Result<()> {
         // Setting the same one again would take the routes through the interface down with the old one.
-        if self.address == Some(ip) {
+        if self.want.address == Some(ip) {
             return Ok(());
         }
-        self.name.as_ref().map_or(Ok(()), |n| sys::set_address(n, ip))?;
-        self.configure(ip, self.using)?;
-        self.address = Some(ip);
-        if self.using && self.name.is_some() {
-            self.use_exit(false)?;
-            self.use_exit(true)?;
+        self.configure(ip, self.want.using)?;
+        self.want.address = Some(ip);
+        let Some(n) = &self.name else { return Ok(()) };
+        if let Err(e) = sys::set_address(n, ip) {
+            self.want.address = None;
+            return Err(e);
         }
-        Ok(())
+        if self.want.using { sys::use_exit(n, &self.want) } else { Ok(()) }
     }
 
+    pub fn address(&self) -> Option<Ipv4Addr> {
+        self.want.address
+    }
+
+    /// Has a phone's system set everything up at once, the exit included.
     fn configure(&mut self, ip: Ipv4Addr, exit: bool) -> Result<()> {
         if let Some(configure) = &mut self.phone {
             let fd = configure(&Settings::new(ip, exit))?;
@@ -158,30 +176,60 @@ impl Tun {
         Ok(())
     }
 
-    /// Lets the network's other devices reach the internet through this one.
-    pub fn offer_exit(&mut self, on: bool) -> Result<()> {
-        let Some(n) = self.name.as_ref().filter(|_| self.offering != on) else { return Ok(()) };
-        self.offering = on;
-        sys::offer_exit(n, on)
+    /// Keeps our addresses ours: no other network this machine is on can use them, take them over or reach us at them. Can
+    /// be called again to repair what something else undid.
+    pub fn protect(&self) -> Result<()> {
+        self.name.as_ref().filter(|_| self.want.address.is_some()).map_or(Ok(()), |n| sys::protect(n, &self.want))
     }
 
-    /// Sends this device's internet traffic into the interface. What the local network is asked for directly stays there.
-    pub fn use_exit(&mut self, on: bool) -> Result<()> {
-        if self.using == on {
+    /// Looks whether what `protect` and `use_exit` set up is still there, one answer for each. Takes a moment, so it's for
+    /// another thread.
+    pub fn check(&self) -> impl FnOnce() -> (bool, bool) + Send + 'static {
+        let (name, want) = (self.name.clone(), self.want.clone());
+        move || {
+            let Some(n) = name else { return (true, true) };
+            (want.address.is_none() || sys::protected(&n, &want), !want.using || sys::exit_holds(&n, &want))
+        }
+    }
+
+    /// Lets the network's other devices reach the internet through this one.
+    pub fn offer_exit(&mut self, on: bool) -> Result<()> {
+        if self.want.offering == on {
             return Ok(());
         }
-        if let Some(ip) = self.address {
+        self.want.offering = on;
+        let done = self.name.as_ref().map_or(Ok(()), |n| sys::offer_exit(n, &self.want));
+        if done.is_err() {
+            self.want.offering = false;
+        }
+        done
+    }
+
+    pub fn offering_exit(&self) -> bool {
+        self.want.offering
+    }
+
+    /// Sends this device's internet traffic into the interface, and lets none out another way: not before there is an
+    /// address, not when the interface is gone, not until this is turned off. Private addresses on the local network
+    /// stay reachable. Can be called again to repair what something else undid, which a phone's system never needs.
+    pub fn use_exit(&mut self, on: bool) -> Result<()> {
+        if self.want.using != on
+            && let Some(ip) = self.want.address
+        {
             self.configure(ip, on)?;
         }
-        self.using = on;
-        if let Some(n) = &self.name {
-            sys::use_exit(n, on);
-        }
-        Ok(())
+        self.want.using = on;
+        let Some(n) = &self.name else { return Ok(()) };
+        if on { sys::use_exit(n, &self.want) } else { sys::leave_exit(Some((n, &self.want))) }
     }
 
     pub fn using_exit(&self) -> bool {
-        self.using
+        self.want.using
+    }
+
+    /// What of ours may go around the exit, from the next `use_exit` on.
+    pub fn let_out(&mut self, port: u16, servers: &[SocketAddr]) {
+        (self.want.port, self.want.servers) = (port, servers.to_vec());
     }
 
     /// Gives the devices their `<name>.rift` names, in the hosts file every computer already reads. Phones have
@@ -195,11 +243,22 @@ impl Tun {
 
 impl Drop for Tun {
     fn drop(&mut self) {
-        self.phone = None; // its system takes the tunnel down itself
-        let _ = self.use_exit(false);
-        let _ = self.offer_exit(false);
         self.set_names(&[]);
+        self.want.offering = false;
+        if let Some(n) = &self.name {
+            sys::close(n, &self.want);
+        }
     }
+}
+
+/// Lets traffic out in the open again. For commands: the running device may be gone, or do the same a moment later.
+pub fn leave_exit() -> Result<()> {
+    sys::leave_exit(None)
+}
+
+/// Blocks traffic before there is an interface to send it to, for the time between the machine's start and ours.
+pub fn block() -> Result<()> {
+    sys::use_exit("", &Want { using: true, ..Want::default() })
 }
 
 fn read(fd: i32, buf: &mut [u8], header: bool) -> io::Result<usize> {
@@ -250,30 +309,43 @@ pub fn bypass(socket: &socket2::SockRef<'_>, v6: bool) {
     sys::bypass(socket, v6);
 }
 
-fn run(program: &str, args: &[&str]) -> Result<()> {
+fn output(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program).args(args).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&out.stdout).into());
     }
-    Err(format!("{program} {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()).into())
+    let why = String::from_utf8_lossy(&out.stderr);
+    Err(format!("{program} {}: {}", args.join(" "), why.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed")).into())
 }
 
-/// Runs each command, saying what failed and going on.
-fn each(commands: &[&str]) {
-    for c in commands {
-        let words: Vec<_> = c.split(' ').collect();
-        if let Err(e) = run(words[0], &words[1..]) {
-            eprintln!("{e}");
-        }
-    }
+fn run(command: &str) -> Result<()> {
+    let words: Vec<_> = command.split(' ').collect();
+    output(words[0], &words[1..]).map(drop)
+}
+
+/// Runs every command, whatever the others do, and gives the first failure. What is there already is fine.
+fn all(commands: &[String]) -> Result<()> {
+    let mut failed = commands.iter().filter_map(|c| run(c).err()).filter(|e| !e.to_string().contains("File exists")).collect::<Vec<_>>();
+    if failed.is_empty() { Ok(()) } else { Err(failed.remove(0)) }
 }
 
 /// For taking down what may not be there.
-fn quietly(commands: &[&str]) {
-    for c in commands {
-        let words: Vec<_> = c.split(' ').collect();
-        let _ = run(words[0], &words[1..]);
+fn quietly(commands: &[String]) {
+    let _ = all(commands);
+}
+
+/// The kernel only forwards for everyone or for no one, so what we turn on is turned off again: a note says that it was us.
+/// Not if something else that needs it came along since: containers and virtual machines, which bring a bridge.
+fn forwarding(on: bool, enabled: bool, bridged: bool, set: impl Fn(bool) -> Result<()>) -> Result<()> {
+    let note = crate::state::dir().join("forwarding");
+    if on && !enabled {
+        std::fs::write(&note, "")?;
+        return set(true);
     }
+    if !on && std::fs::remove_file(&note).is_ok() && !bridged {
+        return set(false);
+    }
+    Ok(())
 }
 
 fn pipe(program: &str, args: &[&str], input: &str) -> Result<()> {
@@ -302,11 +374,31 @@ mod sys {
         Ok(())
     }
 
-    pub fn offer_exit(_: &str, _: bool) -> Result<()> {
+    pub fn protect(_: &str, _: &Want) -> Result<()> {
         Ok(())
     }
 
-    pub fn use_exit(_: &str, _: bool) {}
+    pub fn protected(_: &str, _: &Want) -> bool {
+        true
+    }
+
+    pub fn offer_exit(_: &str, _: &Want) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn use_exit(_: &str, _: &Want) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn leave_exit(_: Option<(&str, &Want)>) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn exit_holds(_: &str, _: &Want) -> bool {
+        true
+    }
+
+    pub fn close(_: &str, _: &Want) {}
 
     pub fn bypass(_: &socket2::SockRef<'_>, _: bool) {}
 }
@@ -316,11 +408,18 @@ mod sys {
     use super::*;
     use std::os::fd::FromRawFd;
 
+    const NAME: &str = "rift0";
     const MARK: u32 = 0x7269;
+    /// Our routing table. Below 256, which is all busybox knows.
+    const TABLE: u32 = 213;
+    /// Rules are tried in the order of these numbers. The first keeps our network's addresses ours; the rest are the exit's.
+    const OURS: u32 = 5099;
+    const FIRST: u32 = 5100;
+    const PAST: u32 = 5115;
     const RESOLV: &str = "/etc/resolv.conf";
+    const FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
 
     pub fn open() -> io::Result<(OwnedFd, String)> {
-        let name = "rift0";
         unsafe {
             let fd = libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
             if fd < 0 {
@@ -328,96 +427,213 @@ mod sys {
             }
             let fd = OwnedFd::from_raw_fd(fd);
             let mut req: libc::ifreq = std::mem::zeroed();
-            for (to, from) in req.ifr_name.iter_mut().zip(name.bytes()) {
+            for (to, from) in req.ifr_name.iter_mut().zip(NAME.bytes()) {
                 *to = from as _;
             }
             req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
             if libc::ioctl(fd.as_raw_fd(), libc::TUNSETIFF as _, &req) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok((fd, name.into()))
+            Ok((fd, NAME.into()))
         }
     }
 
     pub fn set_address(name: &str, ip: Ipv4Addr) -> Result<()> {
-        run("ip", &["addr", "flush", "dev", name])?;
-        run("ip", &["addr", "add", &format!("{ip}/16"), "dev", name])?;
-        run("ip", &["link", "set", name, "mtu", &MTU.to_string(), "up"])
+        run(&format!("ip addr flush dev {name}"))?;
+        run(&format!("ip addr add {ip}/16 dev {name}"))?;
+        run(&format!("ip link set {name} mtu {MTU} up"))
     }
 
-    /// Turns a kernel setting on, unless it is already: in a container it can only be read.
-    fn set_sysctl(name: &str) -> io::Result<()> {
-        let path = std::path::Path::new("/proc/sys").join(name);
-        if std::fs::read_to_string(&path)?.trim() == "1" { Ok(()) } else { std::fs::write(path, "1") }
+    /// Our network's addresses lead to us or nowhere.
+    fn claim() -> [String; 2] {
+        [format!("ip -4 route add unreachable {NET} metric 9999 table {TABLE}"), format!("ip -4 rule add pref {OURS} to {NET} table {TABLE}")]
     }
 
-    pub fn offer_exit(name: &str, on: bool) -> Result<()> {
-        let net = format!("{}.{}.0.0/16", NET[0], NET[1]);
-        let rules = [
-            format!("POSTROUTING -t nat -s {net} ! -o {name} -j MASQUERADE"),
-            format!("FORWARD -i {name} -s {net} -j ACCEPT"),
-            format!("FORWARD -o {name} -d {net} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"),
-        ];
-        let iptables = run("iptables", &["-w", "-S", "FORWARD"]).is_ok();
-        if iptables {
-            for r in &rules {
-                quietly(&[&format!("iptables -w -D {r}")]);
-            }
-        } else {
-            quietly(&["nft delete table ip riftdoor"]);
+    /// Our rule goes before the main table, where a local network could claim some of our addresses with a narrower route.
+    pub fn protect(name: &str, want: &Want) -> Result<()> {
+        let ours = all(&claim()).and(run(&format!("ip -4 route replace {NET} dev {name} table {TABLE}")));
+        // This clears what a run that was killed left behind, too.
+        offer_exit(name, want).and(ours)
+    }
+
+    pub fn protected(name: &str, want: &Want) -> bool {
+        let routes = output("ip", &["-4", "route", "show", "table", &TABLE.to_string()]).unwrap_or_default();
+        let rules = output("ip", &["-4", "rule"]).unwrap_or_default();
+        routes.contains(&format!("unreachable {NET}"))
+            && routes.contains(&format!("{NET} dev {name}"))
+            && rules.lines().any(|l| l.starts_with(&format!("{OURS}:")))
+            && firewall_holds(want.offering)
+            && (!want.offering || std::fs::read_to_string(FORWARD).is_ok_and(|f| f.trim() == "1"))
+    }
+
+    /// Nobody but our devices may use our addresses, whichever way they come in; and nobody may come in through an exit,
+    /// only answers. The first two are for every device, the rest for one that offers an exit. Each goes in above the one
+    /// before.
+    fn chains() -> [String; 6] {
+        [
+            format!("INPUT ! -i {NAME} -d {NET} -m addrtype ! --src-type LOCAL -j DROP"),
+            format!("INPUT ! -i {NAME} -s {NET} -m addrtype ! --src-type LOCAL -j DROP"),
+            format!("POSTROUTING -t nat -s {NET} ! -o {NAME} -j MASQUERADE"),
+            format!("FORWARD -o {NAME} -j DROP"),
+            format!("FORWARD -i {NAME} -s {NET} -j ACCEPT"),
+            format!("FORWARD -o {NAME} -d {NET} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"),
+        ]
+    }
+
+    fn iptables(what: &str, chains: &[String]) -> Result<()> {
+        all(&chains.iter().map(|c| format!("iptables -w {what} {c}")).collect::<Vec<_>>())
+    }
+
+    fn has_iptables() -> bool {
+        run("iptables -w -S FORWARD").is_ok()
+    }
+
+    fn firewall_holds(offering: bool) -> bool {
+        if has_iptables() {
+            return iptables("-C", &chains()[..if offering { 6 } else { 2 }]).is_ok();
         }
-        if !on {
-            return Ok(());
+        let table = output("nft", &["list", "table", "ip", "riftdoor"]).unwrap_or_default();
+        table.matches("fib saddr").count() == 2 && (!offering || (table.contains("masquerade") && table.contains("chain forward")))
+    }
+
+    /// By iptables, or nft where there is none.
+    fn firewall(offering: bool) -> Result<()> {
+        if has_iptables() {
+            let _ = iptables("-D", &chains());
+            return iptables("-I", &chains()[..if offering { 6 } else { 2 }]);
         }
-        set_sysctl("net/ipv4/ip_forward").map_err(|e| format!("can't turn on IP forwarding: {e}"))?;
-        if iptables {
-            for r in &rules {
-                run("iptables", &["-w", "-I"].into_iter().chain(r.split(' ')).collect::<Vec<_>>())?;
-            }
-            return Ok(());
-        }
-        let table = format!(
-            "table ip riftdoor {{ chain post {{ type nat hook postrouting priority 100; ip saddr {net} oifname != \"{name}\" masquerade; }} }}"
+        let exit = format!(
+            "chain forward {{ type filter hook forward priority 0; oifname \"{NAME}\" ct state != {{ established, related }} drop; }}
+             chain post {{ type nat hook postrouting priority 100; ip saddr {NET} oifname != \"{NAME}\" masquerade; }}"
         );
-        pipe("nft", &["-f", "-"], &table).map_err(|e| format!("being an exit needs iptables or nft: {e}").into())
+        let table = format!(
+            "table ip riftdoor\ndelete table ip riftdoor\ntable ip riftdoor {{
+             chain input {{ type filter hook input priority 0;
+               iifname != \"{NAME}\" ip daddr {NET} fib saddr type != local drop
+               iifname != \"{NAME}\" ip saddr {NET} fib saddr type != local drop
+             }}
+             {} }}\n",
+            if offering { &exit } else { "" }
+        );
+        pipe("nft", &["-f", "-"], &table).map_err(|e| format!("this needs iptables or nft: {e}").into())
     }
 
-    /// wg-quick's way: everything but our own marked sockets goes by a table whose default is the tunnel, except what
-    /// the main table has a more specific route for, such as the local network. IPv6 is refused, so it can't leak.
-    pub fn use_exit(name: &str, on: bool) {
-        for v in ["-4", "-6"] {
-            quietly(&[&format!("ip {v} rule del pref 5100"), &format!("ip {v} rule del pref 5101"), &format!("ip {v} route flush table {MARK}")]);
+    pub fn offer_exit(_: &str, want: &Want) -> Result<()> {
+        firewall(want.offering)?;
+        let enabled = std::fs::read_to_string(FORWARD)?.trim() == "1"; // in a container it may only be read
+        let bridged = std::fs::read_dir("/sys/class/net")?.flatten().any(|n| n.path().join("bridge").exists());
+        forwarding(want.offering, enabled, bridged, |on| {
+            std::fs::write(FORWARD, if on { "1" } else { "0" }).map_err(|e| format!("can't turn IP forwarding on or off: {e}").into())
+        })
+    }
+
+    fn versions() -> &'static [&'static str] {
+        if std::path::Path::new("/proc/net/if_inet6").exists() { &["-4", "-6"] } else { &["-4"] }
+    }
+
+    /// Everything goes by our table, with three exceptions: our own marked sockets; private addresses that the main table
+    /// has a route for, such as the local network; and never lookups, even to those. Only private ones, because a local
+    /// network can hand out routes for any address it likes.
+    fn rules(v: &str) -> Vec<String> {
+        let private: &[&str] =
+            if v == "-4" { &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"] } else { &["fe80::/10", "fc00::/7"] };
+        let mut rules = vec![format!("fwmark {MARK} goto {PAST}")];
+        rules.extend(["udp", "tcp"].map(|p| format!("ipproto {p} dport 53 table {TABLE}")));
+        rules.extend(private.iter().map(|p| format!("to {p} table main suppress_prefixlength 0")));
+        rules.push(format!("table {TABLE}"));
+        rules
+    }
+
+    /// The table's default is the tunnel. Below it is a route to nowhere, which is all there is for IPv6, and all that's
+    /// left when the interface goes.
+    pub fn use_exit(name: &str, want: &Want) -> Result<()> {
+        let mut commands = claim().to_vec();
+        for v in versions() {
+            commands.push(format!("ip {v} route add unreachable default metric 9999 table {TABLE}"));
+            commands.push(format!("ip {v} rule add pref {PAST} nop"));
+            commands.extend(rules(v).iter().zip(FIRST..).map(|(r, n)| format!("ip {v} rule add pref {n} {r}")));
         }
-        quietly(&[&format!("resolvectl revert {name}")]);
+        all(&commands).map_err(|e| format!("this needs iproute2 (busybox isn't enough): {e}"))?;
+        let path = "/proc/sys/net/ipv4/conf/all/src_valid_mark"; // or a strict rp_filter drops what the server answers
+        if std::fs::read_to_string(path).is_ok_and(|v| v.trim() != "1") {
+            let _ = std::fs::write(path, "1");
+        }
+        if want.address.is_none() {
+            return Ok(());
+        }
+        run(&format!("ip -4 route replace default dev {name} table {TABLE}"))?;
+        resolve_through(name)
+    }
+
+    fn our_resolv() -> String {
+        DNS.iter().map(|d| format!("nameserver {d}\n")).collect()
+    }
+
+    /// Whether lookups go to systemd-resolved, which `resolvectl` can direct.
+    fn resolved() -> bool {
+        let text = std::fs::read_to_string(RESOLV).unwrap_or_default();
+        let mut servers = text.lines().filter_map(|l| l.strip_prefix("nameserver ")).map(str::trim).peekable();
+        servers.peek().is_some() && servers.all(|s| s == "127.0.0.53" || s == "127.0.0.54")
+    }
+
+    fn resolve_through(name: &str) -> Result<()> {
+        let [a, b] = DNS;
+        let told =
+            all(&[format!("resolvectl dns {name} {a} {b}"), format!("resolvectl domain {name} ~."), format!("resolvectl default-route {name} yes")]);
+        let old = std::fs::read_to_string(RESOLV).unwrap_or_default();
+        if (told.is_ok() && resolved()) || old == our_resolv() {
+            return Ok(());
+        }
+        crate::state::write(&crate::state::dir(), "resolv.conf", old.as_bytes(), 0o644)?;
+        std::fs::write(RESOLV, our_resolv()).map_err(|e| format!("{RESOLV}: {e}").into())
+    }
+
+    /// What keeps our network's addresses ours, for when we're gone.
+    fn release() {
+        quietly(&[format!("ip -4 rule del pref {OURS}"), format!("ip -4 route del unreachable {NET} table {TABLE}")]);
+    }
+
+    pub fn leave_exit(_: Option<(&str, &Want)>) -> Result<()> {
+        // Left behind by a run that stopped with an exit chosen.
+        if !std::path::Path::new("/sys/class/net").join(NAME).exists() {
+            release();
+        }
+        for v in versions() {
+            quietly(&(FIRST..=PAST).map(|n| format!("ip {v} rule del pref {n}")).collect::<Vec<_>>());
+            quietly(&[format!("ip {v} route del default dev {NAME} table {TABLE}"), format!("ip {v} route del unreachable default table {TABLE}")]);
+        }
+        quietly(&[format!("resolvectl revert {NAME}")]);
         let saved = crate::state::dir().join("resolv.conf");
-        if std::fs::read(&saved).is_ok_and(|old| std::fs::write(RESOLV, old).is_ok()) {
+        if let Ok(old) = std::fs::read(&saved) {
+            // Unless someone else has written it since.
+            if std::fs::read_to_string(RESOLV).is_ok_and(|now| now == our_resolv()) {
+                std::fs::write(RESOLV, old).map_err(|e| format!("{RESOLV}: {e}"))?;
+            }
             let _ = std::fs::remove_file(&saved);
         }
-        if !on {
-            return;
-        }
-        let _ = set_sysctl("net/ipv4/conf/all/src_valid_mark"); // or a strict rp_filter drops what the server answers
-        each(&[
-            &format!("ip -4 route add default dev {name} table {MARK}"),
-            // Should that route ever go, traffic stops here instead of falling through to the open one.
-            &format!("ip -4 route add unreachable default metric 9999 table {MARK}"),
-            "ip -4 rule add pref 5100 table main suppress_prefixlength 0",
-            &format!("ip -4 rule add pref 5101 not fwmark {MARK} table {MARK}"),
-        ]);
-        if std::path::Path::new("/proc/net/if_inet6").exists() {
-            each(&[
-                &format!("ip -6 route add unreachable default table {MARK}"),
-                "ip -6 rule add pref 5100 table main suppress_prefixlength 0",
-                &format!("ip -6 rule add pref 5101 not fwmark {MARK} table {MARK}"),
-            ]);
-        }
-        if run("resolvectl", &["dns", name, &DNS[0].to_string(), &DNS[1].to_string()]).is_ok() {
-            each(&[&format!("resolvectl domain {name} ~."), &format!("resolvectl default-route {name} yes")]);
-        } else if let Ok(old) = std::fs::read(RESOLV) {
-            let new: String = DNS.iter().map(|d| format!("nameserver {d}\n")).collect();
-            if let Err(e) = std::fs::write(&saved, old).and_then(|()| std::fs::write(RESOLV, new)) {
-                eprintln!("{RESOLV}: {e}");
-            }
+        Ok(())
+    }
+
+    pub fn exit_holds(name: &str, want: &Want) -> bool {
+        let rules = versions().iter().all(|v| {
+            let list = output("ip", &[v, "rule"]).unwrap_or_default();
+            (FIRST..).take(rules(v).len()).chain([PAST]).all(|n| list.lines().any(|l| l.starts_with(&format!("{n}:"))))
+        });
+        let route = || output("ip", &["-4", "route", "show", "table", &TABLE.to_string()]).is_ok_and(|r| r.contains(&format!("default dev {name}")));
+        // systemd-resolved may have started after us, and know nothing of it.
+        let told = || output("resolvectl", &["dns", name]).is_ok_and(|d| d.contains(&DNS[0].to_string()));
+        let lookups = || if resolved() { told() } else { std::fs::read_to_string(RESOLV).is_ok_and(|t| t == our_resolv()) };
+        rules && (want.address.is_none() || (route() && lookups()))
+    }
+
+    pub fn close(name: &str, want: &Want) {
+        let _ = offer_exit(name, want);
+        let _ = iptables("-D", &chains());
+        quietly(&["nft delete table ip riftdoor".into()]);
+        // With an exit chosen these stay too, or what is meant for our devices would go to the local network.
+        if !want.using {
+            release();
+            let _ = leave_exit(None);
         }
     }
 
@@ -431,10 +647,15 @@ mod sys {
     use super::*;
     use std::num::NonZeroU32;
     use std::os::fd::FromRawFd;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static USING: AtomicBool = AtomicBool::new(false);
+    /// The rules last given to pf, and how it lists them.
+    static LOADED: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
     const PF: &str = "com.apple/riftdoor"; // under the anchor the system's own rules already load
+    const FORWARD: &str = "net.inet.ip.forwarding";
+    const RESOLVERS: &str = "State:/Network/Service/riftdoor/DNS";
 
     pub fn open() -> io::Result<(OwnedFd, String)> {
         unsafe {
@@ -469,55 +690,134 @@ mod sys {
     }
 
     pub fn set_address(name: &str, ip: Ipv4Addr) -> Result<()> {
-        let ip = ip.to_string();
-        run("/sbin/ifconfig", &[name, "inet", &ip, &ip, "netmask", "255.255.0.0", "mtu", &MTU.to_string(), "up"])?;
-        let net = format!("{}.{}.0.0/16", NET[0], NET[1]);
-        quietly(&[&format!("/sbin/route -q -n delete -net {net}")]);
-        run("/sbin/route", &["-q", "-n", "add", "-net", &net, "-interface", name])
+        run(&format!("/sbin/ifconfig {name} inet {ip} {ip} netmask 255.255.0.0 mtu {MTU} up"))?;
+        quietly(&[format!("/sbin/route -q -n delete -net {NET}")]);
+        run(&format!("/sbin/route -q -n add -net {NET} -interface {name}"))
     }
 
-    pub fn offer_exit(name: &str, on: bool) -> Result<()> {
-        if !on {
-            quietly(&[&format!("/sbin/pfctl -a {PF} -F all")]);
+    pub fn protect(name: &str, want: &Want) -> Result<()> {
+        offer_exit(name, want)
+    }
+
+    /// Also not when the rules should be others by now: the machine went from Wi-Fi to a cable, say.
+    pub fn protected(name: &str, want: &Want) -> bool {
+        let now = (rules(name, want), listed());
+        let forwards = || output("/usr/sbin/sysctl", &["-n", FORWARD]).is_ok_and(|f| f.trim() == "1");
+        *LOADED.lock().expect("no one panics with it") == now && firewall_works() && (!want.offering || forwards())
+    }
+
+    fn listed() -> String {
+        ["nat", "rules"].map(|what| output("/sbin/pfctl", &["-a", PF, "-s", what]).unwrap_or_default()).concat()
+    }
+
+    /// Everything we ask of pf, replaced in one step.
+    fn rules(name: &str, want: &Want) -> String {
+        let mut r = String::new();
+        if want.offering
+            && let Some((_, out)) = default_interface()
+        {
+            r += &format!("nat on {out} inet from {NET} to any -> ({out})\n");
+        }
+        if let Some(ip) = want.address {
+            // Nobody but our devices may use our addresses, whichever way they come in.
+            r += &format!("pass quick on lo0 inet from any to {NET} no state\n");
+            r += &format!("block drop in quick on ! {name} inet from any to {NET}\nblock drop in quick on ! {name} inet from {NET} to any\n");
+            if want.offering {
+                // And nobody may come in through an exit, only answers.
+                r += &format!(
+                    "pass in quick on {name} inet from {NET} to any keep state\npass out quick on {name} inet from {ip} to any keep state\n"
+                );
+                r += &format!("block drop out quick on {name}\n");
+            }
+        }
+        if want.using {
+            // The routes send everything into the tunnel; this holds when they don't, or when it's gone. Only private
+            // addresses stay reachable, because a local network can hand out routes for any address it likes.
+            r += "pass out quick on lo0 all no state\n";
+            if want.address.is_some() {
+                r += &format!("pass out quick on {name} all no state\n");
+            }
+            r += &format!("block return out quick inet from any to {NET}\n");
+            if want.port != 0 {
+                r += &format!("pass out quick proto udp from any port {} to any no state\n", want.port);
+            }
+            for s in &want.servers {
+                r += &format!("pass out quick proto tcp from any to {} port {} user root no state\n", s.ip(), s.port());
+            }
+            r += "block return out quick proto { tcp, udp } from any to any port 53\n";
+            r += "pass out quick inet from any to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/24, 255.255.255.255 } no state\n";
+            r += "pass out quick inet6 from any to { fe80::/10, fc00::/7, ff00::/8 } no state\nblock return out quick all\n";
+        }
+        r
+    }
+
+    fn firewall(name: &str, want: &Want) -> Result<()> {
+        let rules = rules(name, want);
+        pipe("/sbin/pfctl", &["-a", PF, "-f", "-"], &rules)?;
+        quietly(&["/sbin/pfctl -e".into()]); // fails when it's already on
+        *LOADED.lock().expect("no one panics with it") = (rules, listed());
+        if firewall_works() { Ok(()) } else { Err("another program has replaced the system's firewall rules (pf), ours included".into()) }
+    }
+
+    fn firewall_works() -> bool {
+        output("/sbin/pfctl", &["-s", "info"]).is_ok_and(|i| i.contains("Status: Enabled"))
+            && output("/sbin/pfctl", &["-s", "rules"]).is_ok_and(|r| r.contains("anchor \"com.apple/*\""))
+    }
+
+    pub fn offer_exit(name: &str, want: &Want) -> Result<()> {
+        firewall(name, want)?;
+        let enabled = output("/usr/sbin/sysctl", &["-n", FORWARD])?.trim() == "1";
+        forwarding(want.offering, enabled, run("/sbin/ifconfig bridge100").is_ok(), |on| {
+            run(&format!("/usr/sbin/sysctl -w {FORWARD}={}", u8::from(on)))
+        })
+    }
+
+    /// Two routes that together beat the default one without replacing it, and a firewall that lets nothing around them.
+    pub fn use_exit(name: &str, want: &Want) -> Result<()> {
+        USING.store(true, Ordering::Relaxed);
+        firewall(name, want)?;
+        if want.address.is_none() {
             return Ok(());
         }
-        run("/usr/sbin/sysctl", &["-w", "net.inet.ip.forwarding=1"])?;
-        let out = default_interface().ok_or("there's no internet connection to share")?.1;
-        let net = format!("{}.{}.0.0/16", NET[0], NET[1]);
-        pipe(
-            "/sbin/pfctl",
-            &["-a", PF, "-f", "-"],
-            &format!("nat on {out} inet from {net} to any -> ({out})\npass quick on {name} inet from {net} to any\n"),
-        )?;
-        quietly(&["/sbin/pfctl -e"]); // fails when it's already on
-        Ok(())
+        quietly(&["0.0.0.0/1", "128.0.0.0/1"].map(|net| format!("/sbin/route -q -n add -net {net} -interface {name}"))); // may be there
+        if !routed(name) {
+            return Err("something else, such as another VPN, has the routes it needs".into());
+        }
+        let [a, b] = DNS;
+        pipe("/usr/sbin/scutil", &[], &format!("d.init\nd.add ServerAddresses * {a} {b}\nd.add SupplementalMatchDomains * \"\"\nset {RESOLVERS}\n"))
     }
 
-    /// Two routes that together beat the default one without replacing it; local networks are still more specific.
-    /// IPv6 is sent nowhere, so it can't leak.
-    pub fn use_exit(name: &str, on: bool) {
-        USING.store(on, Ordering::Relaxed);
-        let dns = "State:/Network/Service/riftdoor/DNS";
-        if on {
-            each(&[
-                &format!("/sbin/route -q -n add -net 0.0.0.0/1 -interface {name}"),
-                &format!("/sbin/route -q -n add -net 128.0.0.0/1 -interface {name}"),
-                "/sbin/route -q -n add -inet6 -net ::/1 ::1 -reject",
-                "/sbin/route -q -n add -inet6 -net 8000::/1 ::1 -reject",
-            ]);
-            let set = format!(
-                "d.init\nd.add ServerAddresses * {}\nd.add SupplementalMatchDomains * \"\"\nset {dns}\n",
-                DNS.map(|d| d.to_string()).join(" ")
-            );
-            if let Err(e) = pipe("/usr/sbin/scutil", &[], &set) {
-                eprintln!("{e}");
-            }
-        } else {
-            for r in ["-net 0.0.0.0/1", "-net 128.0.0.0/1"] {
-                quietly(&[&format!("/sbin/route -q -n delete {r} -interface {name}")]);
-            }
-            quietly(&["/sbin/route -q -n delete -inet6 -net ::/1 ::1", "/sbin/route -q -n delete -inet6 -net 8000::/1 ::1"]);
-            let _ = pipe("/usr/sbin/scutil", &[], &format!("remove {dns}\n"));
+    fn routed(name: &str) -> bool {
+        let through = |to| output("/sbin/route", &["-n", "get", to]).is_ok_and(|r| r.lines().any(|l| l.trim() == format!("interface: {name}")));
+        through("1.1.1.1") && through("203.0.113.1")
+    }
+
+    pub fn leave_exit(tun: Option<(&str, &Want)>) -> Result<()> {
+        USING.store(false, Ordering::Relaxed);
+        let _ = pipe("/usr/sbin/scutil", &[], &format!("remove {RESOLVERS}\n"));
+        // Without the interface there are no routes to it either.
+        let Some((name, want)) = tun else {
+            // The rest are a running device's, which will replace the exit's too, but may not be there.
+            return if blocks() { run(&format!("/sbin/pfctl -a {PF} -F all")) } else { Ok(()) };
+        };
+        quietly(&["0.0.0.0/1", "128.0.0.0/1"].map(|net| format!("/sbin/route -q -n delete -net {net} -interface {name}")));
+        firewall(name, want)
+    }
+
+    fn blocks() -> bool {
+        listed().contains("block return out quick all")
+    }
+
+    pub fn exit_holds(name: &str, want: &Want) -> bool {
+        firewall_works() && blocks() && (want.address.is_none() || routed(name))
+    }
+
+    pub fn close(name: &str, want: &Want) {
+        // The interface goes with us, and its name to whoever asks next.
+        let left = Want { using: want.using, ..Want::default() };
+        let _ = offer_exit(name, &left);
+        if !want.using {
+            let _ = leave_exit(Some((name, &left)));
         }
     }
 
@@ -532,8 +832,7 @@ mod sys {
 
     /// The interface of the real default route, which the two halves above leave in place.
     fn default_interface() -> Option<(NonZeroU32, String)> {
-        let out = Command::new("/sbin/route").args(["-n", "get", "default"]).stdin(Stdio::null()).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = output("/sbin/route", &["-n", "get", "default"]).ok()?;
         let name = text.lines().find_map(|l| l.trim().strip_prefix("interface: "))?.to_string();
         let c = std::ffi::CString::new(name.clone()).ok()?;
         Some((NonZeroU32::new(unsafe { libc::if_nametoindex(c.as_ptr()) })?, name))

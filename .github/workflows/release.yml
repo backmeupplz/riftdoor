@@ -1,5 +1,5 @@
-# On the GitHub mirror: waits for the release git.borodutch.com builds and signs for this tag (.forgejo/workflows/release.yml),
-# checks it, and publishes the same files here and as ghcr.io/backmeupplz/riftdoor.
+# On the GitHub mirror: waits for the release git.borodutch.com builds for this tag (.forgejo/workflows/release.yml) to be
+# signed (packaging/sign.sh), checks it, and publishes the same files here and as ghcr.io/backmeupplz/riftdoor.
 name: Mirror release
 on:
   push:
@@ -25,6 +25,9 @@ jobs:
           ssh-keygen -Y verify -f ../signers -I release@riftdoor.com -n riftdoor-release -s SHA256SUMS.sig < SHA256SUMS
           for f in $(cut -d' ' -f3 SHA256SUMS); do curl -fsSL -o "$f" "$from/$f"; done
           sha256sum -c SHA256SUMS
+          # Signed, but for this tag? An older release's files are signed too.
+          tar -xzOf riftdoor-x86_64-unknown-linux-musl.tar.gz riftdoor > ../riftdoor && chmod +x ../riftdoor
+          [ "$(../riftdoor version)" = "riftdoor ${GITHUB_REF_NAME#v}" ]
       - name: On GitHub
         env:
           GH_TOKEN: ${{ github.token }}

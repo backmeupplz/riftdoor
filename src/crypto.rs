@@ -67,11 +67,13 @@ pub struct PasswordKeys {
     pub wrap: Key,
 }
 
-pub fn password_keys(email: &str, password: &str) -> PasswordKeys {
+/// The server's host goes in, so whoever runs one server can't use what it's told to log in to another.
+pub fn password_keys(host: &str, email: &str, password: &str) -> PasswordKeys {
     let params = argon2::Params::new(64 * 1024, 3, 1, Some(32)).expect("valid parameters");
+    let salt = sha256(&[b"riftdoor v2\n", host.to_ascii_lowercase().as_bytes(), b"\n", normal_email(email).as_bytes()]);
     let mut master = [0; 32];
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-        .hash_password_into(password.as_bytes(), &sha256(&[b"riftdoor v1", normal_email(email).as_bytes()]), &mut master)
+        .hash_password_into(password.as_bytes(), &salt, &mut master)
         .expect("valid lengths");
     PasswordKeys { auth: derive(&master, b"", &[b"riftdoor auth"]), wrap: derive(&master, b"", &[b"riftdoor wrap"]) }
 }
@@ -114,6 +116,16 @@ pub fn answer(network: &Key, ids: (u64, u64), offer: &[u8]) -> Option<(Vec<u8>, 
 fn psk(network: &Key, (offerer, answerer): (u64, u64), ss: &[u8], offer: &[u8], ct: &[u8]) -> Key {
     let ikm = [&derive(network, b"", &[b"riftdoor psk"])[..], ss].concat();
     derive(&ikm, &sha256(&[offer, ct]), &[b"riftdoor pair", &offerer.to_be_bytes(), &answerer.to_be_bytes()])
+}
+
+/// Seals what two devices tell each other outside WireGuard. The network key keeps the server out, and the devices' own
+/// keys every other device, one that was removed included.
+pub fn pair_key(network: &Key, ours: &StaticSecret, theirs: &PublicKey) -> Option<Key> {
+    let shared = ours.diffie_hellman(theirs);
+    let mut ends = [PublicKey::from(ours).to_bytes(), theirs.to_bytes()];
+    ends.sort();
+    let key = || derive(&[&network[..], shared.as_bytes()].concat(), b"", &[b"riftdoor pair messages", &ends[0], &ends[1]]);
+    shared.was_contributory().then(key)
 }
 
 /// rustls that speaks X25519MLKEM768 and nothing else: a server without it is refused, not quietly downgraded to.
@@ -223,12 +235,24 @@ mod tests {
     }
 
     #[test]
+    fn only_the_two_devices_share_their_pair_key() {
+        let [a, b, c] = [(); 3].map(|()| StaticSecret::from(random::<32>()));
+        let (net, public) = (random(), |k: &StaticSecret| PublicKey::from(k));
+        let ab = pair_key(&net, &a, &public(&b));
+        assert!(ab.is_some() && ab == pair_key(&net, &b, &public(&a)));
+        assert!(ab != pair_key(&net, &c, &public(&a)) && ab != pair_key(&net, &c, &public(&b)), "another device of the network");
+        assert_ne!(ab, pair_key(&random(), &a, &public(&b)));
+        assert!(pair_key(&net, &a, &PublicKey::from([0; 32])).is_none());
+    }
+
+    #[test]
     fn password_keys_are_stable_and_separate() {
-        let a = password_keys(" Me@Example.com", "correct horse");
-        let b = password_keys("me@example.com", "correct horse");
+        let a = password_keys("One.example", " Me@Example.com", "correct horse");
+        let b = password_keys("one.example", "me@example.com", "correct horse");
         assert_eq!((a.auth, a.wrap), (b.auth, b.wrap));
         assert_ne!(a.auth, a.wrap);
-        assert_ne!(a.auth, password_keys("you@example.com", "correct horse").auth);
+        assert_ne!(a.auth, password_keys("one.example", "you@example.com", "correct horse").auth);
+        assert_ne!(a.auth, password_keys("two.example", "me@example.com", "correct horse").auth);
     }
 
     #[test]

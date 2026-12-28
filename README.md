@@ -18,7 +18,7 @@ ssh me@nas.rift
 ## What it does
 
 - **Direct connections.** Two devices behind different routers find a direct path between them, and use an encrypted relay through the server where a network allows nothing else.
-- **Exits.** `sudo riftdoor offer-exit on` on one device and `sudo riftdoor exit <name>` on another sends all of the second one's internet traffic out through the first, DNS included. If the exit goes away, traffic waits instead of going out in the open.
+- **Exits.** `sudo riftdoor offer-exit on` on one device and `sudo riftdoor exit <name>` on another sends all of the second one's internet traffic out through the first, DNS included. Until `sudo riftdoor exit off`, that traffic goes through the exit or nowhere: also when the exit is away, or Riftdoor stops or crashes. On Linux, using an exit needs iproute2, and being one needs iptables or nft.
 - **Accounts.** An email address and a password, with an authenticator code if you turn it on (`sudo riftdoor 2fa on`). Nobody can reset the password, because it's what unlocks your network.
 - **A server that can't look in.** It passes sealed packets between your devices and never has a key to them. It can't read your devices' names, and it can't add a device of its own. [DESIGN.md](DESIGN.md) says exactly what it does see.
 
@@ -42,12 +42,12 @@ docker run -d --name riftdoor --restart unless-stopped -v riftdoor:/data \
 
 Put HTTPS in front of port 8080 with a proxy that speaks the post-quantum key exchange X25519MLKEM768, such as Caddy 2.10 or later (`caddy reverse-proxy --from vpn.example.com --to 127.0.0.1:8080`) or nginx with OpenSSL 3.5. Riftdoor refuses a server without it. Open UDP port 7433 to the internet, which devices use to learn their public address. Then add `--server https://vpn.example.com` to `riftdoor signup` and `riftdoor login`.
 
-The first account to sign up is the only one, unless you change that:
+The first account to sign up is the only one there will ever be, unless you change that:
 
 | Variable | |
 |---|---|
 | `RIFTDOOR_SIGNUP=open` | Anyone can sign up. Each account is its own network. |
-| `RIFTDOOR_TRUST_PROXY=1` | Count login attempts by the address the proxy puts in `X-Forwarded-For`. Set it behind a proxy, and only there. |
+| `RIFTDOOR_TRUST_PROXY=1` | Count login attempts and connections by the address the proxy puts in `X-Forwarded-For`. Set it behind a proxy, and only there. Caddy needs nothing else; in nginx, add `proxy_set_header X-Forwarded-For $remote_addr;`, or clients can put any address there. |
 | `RIFTDOOR_ADDR`, `RIFTDOOR_UDP` | Where it listens: `0.0.0.0:8080` and `0.0.0.0:7433`. |
 | `RIFTDOOR_PUBLIC_UDP` | The UDP port devices should use, if it's published under another number. |
 | `RIFTDOOR_DB` | The SQLite database: `riftdoor.db`, or `/data/riftdoor.db` in the image. |

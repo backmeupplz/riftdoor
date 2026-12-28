@@ -112,7 +112,7 @@ fn call(dir: &Path, command: &str) -> Result<Value> {
         Command::SignIn(how) => return Ok(block_on(account::sign_in(dir, &how))?.into()),
         Command::Exit { name } => account::use_exit(dir, name.as_deref())?,
         Command::Name { name } => account::change(dir, |s| s.name = name)?,
-        Command::LogOut => block_on(account::log_out(dir))?,
+        Command::LogOut => return Ok(block_on(account::log_out(dir))?.into()),
         Command::DeleteAccount { password, code } => block_on(account::delete(dir, &password, code))?,
         Command::Status => {}
     }

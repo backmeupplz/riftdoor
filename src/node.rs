@@ -2,13 +2,13 @@
 //! through the server when it can't. One task owns all of it.
 // ponytail: one core per device. Split sealing over threads if a server ever needs more than that gives.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use boringtun::noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon};
+use boringtun::noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon, rate_limiter::RateLimiter};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, mpsc};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -18,7 +18,7 @@ use crate::crypto::{self, Key, Offer};
 use crate::dns::{self, Resolver};
 use crate::link::Event;
 use crate::proto::{self, Code, Frame, Msg, Record, Signal, hex};
-use crate::state::{self, Device, State, Status};
+use crate::state::{self, Device, Memory, State, Status};
 use crate::tun::{self, Tun};
 
 /// How often there's something to see to while the network is in use, while only a command could change something, while
@@ -35,6 +35,15 @@ const REKEY: Duration = Duration::from_secs(3600);
 const UNUSED: Duration = Duration::from_secs(10);
 /// Direct paths are pinged this often, and given up after three misses.
 const PING: Duration = Duration::from_secs(3);
+/// How long a direct path that answered pings but carried nothing isn't used again.
+const SHUN: Duration = Duration::from_secs(60);
+/// Handshakes answered in a second before their senders have to prove their address, which costs us far less.
+const HANDSHAKES: u64 = 100;
+/// How often a device moves to another address because the server says its own is taken. By chance that hardly happens
+/// once; without an end to it, the server could wait until the device is where it wants it.
+const MOVES: u8 = 7;
+/// The largest packet we make or pass on, with WireGuard's 32 bytes around it.
+const BUF: usize = 2048;
 
 struct Wg {
     tunn: Tunn,
@@ -47,6 +56,8 @@ struct Peer {
     slot: u16,
     record: Record,
     key: PublicKey,
+    /// Seals signals and probes between the two of us.
+    pair: Key,
     online: bool,
     /// Sent since the last (re)connection to the server.
     listed: bool,
@@ -56,6 +67,7 @@ struct Peer {
     next: Option<Wg>,
     offer: Option<(Offer, Instant)>,
     asked: Option<Instant>,
+    answered: Option<Instant>,
     waiting: VecDeque<Vec<u8>>,
     path: Path,
     last_use: Option<Instant>,
@@ -75,6 +87,7 @@ struct Path {
     since: Option<Instant>,
     tried: Option<Instant>,
     told: Option<Instant>,
+    shunned: Option<Instant>,
 }
 
 /// The ways out, apart from the peers so both can be borrowed at once.
@@ -93,27 +106,46 @@ struct Node {
     key: StaticSecret,
     public: PublicKey,
     network: Key,
-    signal_key: Key,
+    /// Hides probes' senders from the networks in between.
     probe_key: Key,
-    slot: Option<u16>,
+    limiter: Arc<RateLimiter>,
+    memory: Memory,
     connected: bool,
     note: String,
+    /// What went wrong the last time the exit was set up.
+    exit_error: String,
+    /// And when our addresses were protected from other networks.
+    unprotected: String,
+    /// The last time it couldn't be.
+    failed: Option<Instant>,
+    /// Where the checks, on threads of their own, say whether that and the exit are still in place.
+    checked: mpsc::Sender<(bool, bool)>,
+    checks: mpsc::Receiver<(bool, bool)>,
+    checking: bool,
+    last_check: Option<Instant>,
     server_udp: Option<SocketAddr>,
+    /// The last question we asked it.
+    question: [u8; 8],
     /// Our address as the server sees it, and as this machine does.
     seen: Option<SocketAddr>,
     asked: Option<Instant>,
     local: Vec<SocketAddr>,
     looked: Option<Instant>,
     peers: HashMap<u64, Peer>,
+    strangers: BTreeSet<u64>,
     by_index: HashMap<u32, u64>,
     next_index: u32,
     kick: Arc<Notify>,
     resolver: Resolver,
     /// For what finishes later: a phone's lookups.
     events: mpsc::Sender<Event>,
+    /// The server's reason, once it no longer knows this device.
+    signed_out: Option<String>,
     /// Why this run is over, once it is.
     end: Option<String>,
     dirty: bool,
+    /// `memory` has something new in it.
+    learned: bool,
     last_status: Status,
     wrote: Option<Instant>,
     read: Option<Instant>,
@@ -141,11 +173,11 @@ pub async fn run(dir: PathBuf, tun: Tun, stop: impl Future<Output = ()>) -> Resu
 
 /// `run`, with a system that says what happens instead of having to be asked.
 pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver<News>, stop: impl Future<Output = ()>) -> Result<()> {
-    let (changed, state) = (modified(&dir), state::load(&dir)?); // in this order, so a change in between is seen later
+    let (changed, state, memory) = (modified(&dir), state::load(&dir)?, state::memory(&dir)); // in this order, so a change in between is seen later
     let (link, frames) = mpsc::channel(1024);
     let (events_in, mut events) = mpsc::channel(1024);
+    let (checked, checks) = mpsc::channel(1);
     let kick = Arc::new(Notify::new());
-    let keeper = tokio::spawn(crate::link::keep(state.server.clone(), state.token.clone(), frames, events_in.clone(), kick.clone()));
     let (udp, v6) = udp_socket()?;
     let network: Key = state.network[..].try_into()?;
     let key = StaticSecret::from(<Key>::try_from(&state.key[..])?);
@@ -155,26 +187,37 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
         tun,
         out: Out { udp, v6, link },
         public: PublicKey::from(&key),
+        limiter: Arc::new(RateLimiter::new(&PublicKey::from(&key), HANDSHAKES)),
         key,
         network,
-        signal_key: crypto::derive(&network, b"", &[b"riftdoor signal"]),
         probe_key: crypto::derive(&network, b"", &[b"riftdoor probe"]),
-        slot: None,
+        memory,
         connected: false,
         note: "connecting".into(),
+        exit_error: String::new(),
+        unprotected: String::new(),
+        failed: None,
+        checked,
+        checks,
+        checking: false,
+        last_check: None,
         server_udp: None,
+        question: [0; 8],
         seen: None,
         asked: None,
         local: Vec::new(),
         looked: None,
         peers: HashMap::new(),
+        strangers: Default::default(),
         by_index: HashMap::new(),
         next_index: 1,
         kick,
         resolver: Resolver::default(),
-        events: events_in,
+        events: events_in.clone(),
+        signed_out: None,
         end: None,
         dirty: true,
+        learned: false,
         last_status: Status::default(),
         wrote: None,
         read: None,
@@ -182,6 +225,13 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
         heard: SystemTime::now(),
         state,
     };
+    // Before anything is sent: a chosen exit holds traffic back from the first moment, server or no server.
+    node.set_exit();
+    if let Some(slot) = node.memory.slot {
+        node.set_address(slot);
+    }
+    let (server, token) = (node.state.server.clone(), node.state.token.clone());
+    let keeper = tokio::spawn(crate::link::keep(server, token, node.memory.servers.clone(), frames, events_in, node.kick.clone()));
     node.on_tick();
     let tick = tokio::time::sleep(TICK);
     tokio::pin!(tick);
@@ -228,6 +278,9 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
         Err(e) => e.to_string(),
     };
     node.write_status();
+    if node.state.exit.is_some() {
+        eprintln!("internet traffic stays blocked, because an exit is chosen: `riftdoor exit off` lets it out in the open");
+    }
     result
 }
 
@@ -274,33 +327,38 @@ impl Out {
 
 impl Node {
     fn on_event(&mut self, e: Event) {
-        if matches!(e, Event::Up(_) | Event::Frame(_)) {
+        if matches!(e, Event::Up(..) | Event::Frame(_)) {
             self.heard = SystemTime::now();
         }
         match e {
-            Event::Up(server) => {
+            Event::Up(server, all) => {
                 self.server_udp = Some(server);
                 // What was asked on the last connection may have been lost with it.
                 self.peers.values_mut().for_each(|p| (p.listed, p.asked) = (false, None));
+                self.strangers.clear();
+                if self.memory.servers != all {
+                    self.memory.servers = all;
+                    self.remember();
+                    self.set_exit();
+                }
             }
             Event::Down(why) => {
                 self.connected = false;
                 self.note = why;
             }
-            // Its app takes it from here.
-            Event::SignedOut(why) if self.tun.is_phone() => self.end = Some(why),
-            // Stays up, off the network, until someone signs this device in again.
+            // Stays up, off the network, until someone signs this device in again. A chosen exit stays chosen: whoever can
+            // sign this device out mustn't be able to send its traffic out in the open.
             Event::SignedOut(why) => {
                 self.connected = false;
-                self.note = why;
-                self.state.exit = None;
-                self.route();
+                self.note = why.clone();
+                self.signed_out = Some(why);
                 self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.forget(id));
             }
-            Event::Frame(Frame::Packet(_, data)) => self.on_wg(&data),
+            Event::Frame(Frame::Packet(from, data)) => self.on_wg(&data, Err(from)),
             Event::Frame(Frame::Signal(from, sealed)) => {
                 let me = self.state.id;
-                if let Some(s) = crypto::open(&self.signal_key, &proto::signal_aad(from, me), &sealed)
+                if let Some(p) = self.peers.get(&from)
+                    && let Some(s) = crypto::open(&p.pair, &proto::signal_aad(from, me), &sealed)
                     && let Ok(s) = serde_json::from_slice(&s)
                 {
                     self.on_signal(from, s);
@@ -330,10 +388,27 @@ impl Node {
                 let opened = crypto::open(&self.network, &proto::record_aad(id, slot), &record);
                 let record: Option<Record> = opened.and_then(|r| serde_json::from_slice(&r).ok());
                 let key = record.as_ref().and_then(|r| <Key>::try_from(&r.key[..]).ok());
-                let (Some(record), Some(key)) = (record, key.map(PublicKey::from)) else {
-                    eprintln!("ignoring a device this network's key didn't sign up");
-                    return;
+                let key = key.map(PublicKey::from);
+                let pair = key.and_then(|k| crypto::pair_key(&self.network, &self.key, &k));
+                let (Some(record), Some(key), Some(pair)) = (record, key, pair) else {
+                    return self.refuse(id);
                 };
+                // Every device has an address and a key of its own, whatever the server says.
+                let same = |p: &&Peer| p.id != id && (p.slot == slot || p.key == key);
+                let nowhere = !tun::for_devices(slot);
+                let mine = id == self.state.id || key == self.public || Some(slot) == self.memory.slot;
+                let owner = self.memory.owners.get(&slot);
+                let taken = owner.is_some_and(|o| *o != hex::encode(key.as_bytes()));
+                if nowhere || mine || taken || self.peers.values().any(|p| p.listed && same(&p)) {
+                    return self.refuse(id);
+                }
+                if owner.is_none() {
+                    self.memory.owners.insert(slot, hex::encode(key.as_bytes()));
+                    self.learned = true;
+                }
+                self.strangers.remove(&id);
+                let gone: Vec<_> = self.peers.values().filter(same).map(|p| p.id).collect();
+                gone.into_iter().for_each(|id| self.forget(id));
                 if self.peers.get(&id).is_some_and(|p| p.key != key) {
                     self.forget(id);
                 }
@@ -341,12 +416,14 @@ impl Node {
                     id,
                     slot,
                     key,
+                    pair,
                     online,
                     listed: true,
                     cur: None,
                     next: None,
                     offer: None,
                     asked: None,
+                    answered: None,
                     waiting: VecDeque::new(),
                     path: Path::default(),
                     last_use: None,
@@ -366,8 +443,11 @@ impl Node {
                     self.negotiate(id);
                 }
             }
-            Msg::Gone { id } => self.forget(id),
-            Msg::Ready { slot, udp } => {
+            Msg::Gone { id } => {
+                self.strangers.remove(&id);
+                self.forget(id);
+            }
+            Msg::Ready { udp } => {
                 let gone: Vec<_> = self.peers.values().filter(|p| !p.listed).map(|p| p.id).collect();
                 gone.into_iter().for_each(|id| self.forget(id));
                 if let Some(s) = &mut self.server_udp {
@@ -375,12 +455,17 @@ impl Node {
                 }
                 self.connected = true;
                 self.note.clear();
-                self.slot = slot;
                 self.ask_address();
                 self.put();
             }
             Msg::Error { code: Code::SlotTaken, .. } => {
-                self.slot = None;
+                if self.memory.moves == MOVES {
+                    self.note =
+                        "the server says every address this device picks is taken, so the others can't see it. To start over, sign out and in".into();
+                    return;
+                }
+                self.memory.moves += 1;
+                self.memory.slot = None;
                 self.put();
             }
             Msg::Error { text, .. } => self.note = text,
@@ -388,25 +473,79 @@ impl Node {
         }
     }
 
-    /// Tells the server, and through it the others, who we are, at the first free address if we have none yet.
+    /// A device the server lists, but whose entry this network's key didn't seal, or that has another one's address or key.
+    /// Nothing goes to it or comes from it, but its owner should know: it's signed in to the account.
+    fn refuse(&mut self, id: u64) {
+        if self.strangers.len() < 100 && self.strangers.insert(id) {
+            eprintln!("ignoring device {id}, which isn't one of this network");
+        }
+        self.forget(id);
+    }
+
+    /// Tells the server, and through it the others, who we are. The first time that's at a random address, so the server
+    /// can't steer two devices to the same one by keeping quiet about the other.
     fn put(&mut self) {
-        let taken: std::collections::HashSet<u16> = self.peers.values().map(|p| p.slot).collect();
-        let Some(slot) = self.slot.or_else(|| (1..dns::SLOTS[1]).find(|s| !taken.contains(s))) else {
+        let taken = &self.memory.owners;
+        let free = || (0..1000).map(|_| u16::from_be_bytes(crypto::random())).find(|s| tun::for_devices(*s) && !taken.contains_key(s));
+        let Some(slot) = self.memory.slot.or_else(free) else {
             self.note = "this network has no free address left".into();
             return;
         };
-        self.slot = Some(slot);
-        if let Err(e) = self.tun.set_address(tun::ip(slot)) {
-            self.tun_failed(&e.to_string());
+        if self.memory.slot != Some(slot) {
+            self.memory.slot = Some(slot);
+            self.remember();
         }
+        self.set_address(slot);
         if let Err(e) = self.tun.offer_exit(self.state.offer_exit) {
             self.note = format!("can't be an exit: {e}");
             eprintln!("{}", self.note);
         }
-        let record = Record { name: self.state.name.clone(), key: self.public.as_bytes().to_vec(), exit: self.state.offer_exit };
+        let record = Record { name: self.state.name.clone(), key: self.public.as_bytes().to_vec(), exit: self.tun.offering_exit() };
         let record = serde_json::to_vec(&record).expect("a record serializes");
         let record = crypto::seal(&self.network, &proto::record_aad(self.state.id, slot), &record);
         let _ = self.out.link.try_send(Frame::Msg(Msg::Put { slot, record }));
+        self.dirty = true;
+    }
+
+    fn remember(&self) {
+        if let Err(e) = state::remember(&self.dir, &self.memory) {
+            eprintln!("{e}");
+        }
+    }
+
+    fn set_address(&mut self, slot: u16) {
+        if self.tun.address() == Some(tun::ip(slot)) {
+            return;
+        }
+        if let Err(e) = self.tun.set_address(tun::ip(slot)) {
+            self.tun_failed(&e.to_string());
+        }
+        self.protect();
+    }
+
+    fn protect(&mut self) {
+        let error = self.tun.protect().map_or_else(|e| e.to_string(), |()| String::new());
+        if !error.is_empty() && error != self.unprotected {
+            eprintln!("some protection from other networks is missing: {error}");
+        }
+        self.failed = (!error.is_empty()).then(Instant::now);
+        self.dirty |= error != self.unprotected;
+        self.unprotected = error;
+    }
+
+    /// Puts what `riftdoor exit` last said into effect, or puts it back.
+    fn set_exit(&mut self) {
+        let port = self.out.udp.local_addr().map_or(0, |a| a.port());
+        self.tun.let_out(port, &self.memory.servers);
+        let error = self.tun.use_exit(self.state.exit.is_some()).map_or_else(|e| e.to_string(), |()| String::new());
+        if !error.is_empty() && error != self.exit_error {
+            eprintln!("exit: {error}");
+        }
+        if self.tun.is_phone() && !error.is_empty() {
+            return self.tun_failed(&error);
+        }
+        self.exit_error = error;
+        tun::bypass(&(&self.out.udp).into(), self.out.v6);
         self.dirty = true;
     }
 
@@ -435,7 +574,7 @@ impl Node {
     fn on_query(&mut self, q: &dns::Query) {
         let find = |name: &str| {
             let (id, _) = self.names().into_iter().find(|(_, n)| n == name)?;
-            Some(tun::ip(self.peers.get(&id).map(|p| p.slot).or(self.slot)?))
+            Some(tun::ip(self.peers.get(&id).map(|p| p.slot).or(self.memory.slot)?))
         };
         let answer = match dns::answer(q.body, find) {
             None => return,
@@ -485,7 +624,7 @@ impl Node {
         p.last_use = Some(Instant::now());
         p.sent += packet.len() as u64;
         p.unanswered.get_or_insert_with(Instant::now);
-        let mut buf = [0; 2048];
+        let mut buf = [0; BUF];
         if packet.len() + 32 > buf.len() {
             return; // larger than the interface's MTU
         }
@@ -510,15 +649,16 @@ impl Node {
 
     /// The device internet traffic goes through, if one is chosen and willing.
     fn exit(&self) -> Option<u64> {
-        self.state.exit.filter(|id| self.peers.get(id).is_some_and(|p| p.record.exit))
+        let key = self.state.exit?;
+        self.peers.values().find(|p| *p.key.as_bytes() == key && p.record.exit).map(|p| p.id)
     }
 
     fn on_udp(&mut self, data: &[u8], from: SocketAddr) {
         let from = SocketAddr::new(from.ip().to_canonical(), from.port());
         match data.first() {
-            Some(1..=4) => self.on_wg(data),
+            Some(1..=4) => self.on_wg(data, Ok(from)),
             Some(&proto::PROBE) => self.on_probe(&data[1..], from),
-            Some(&proto::YOUARE) if self.server_udp == Some(from) => {
+            Some(&proto::YOUARE) if self.server_udp == Some(from) && data.get(1..9) == Some(&self.question) => {
                 let seen = data.get(9..).and_then(|a| std::str::from_utf8(a).ok()?.parse().ok());
                 if seen.is_some() && self.seen != seen {
                     self.seen = seen;
@@ -529,30 +669,43 @@ impl Node {
         }
     }
 
-    /// A WireGuard packet, whichever way it came: the packet itself proves who sent it.
-    fn on_wg(&mut self, data: &[u8]) {
-        let (id, is_next, confirms) = match Tunn::parse_incoming_packet(data) {
-            Ok(Packet::HandshakeInit(init)) => {
+    /// A WireGuard packet, from an address or through the server from a device's id. That only says where to answer: the
+    /// packet itself proves who sent it.
+    fn on_wg(&mut self, data: &[u8], from: Result<SocketAddr, u64>) {
+        // A tunnel may answer with a packet that waited for it, so there must be room for the largest.
+        let mut buf = vec![0; data.len().max(BUF) + 32];
+        let source = from.map_or_else(|id| IpAddr::V6(u128::from(id).into()), |a| a.ip());
+        let limiter = self.limiter.clone();
+        limiter.reset_count(); // once a second at most
+        // Cheap checks first: finding out who made a handshake costs a Diffie-Hellman.
+        let packet = match limiter.verify_packet(Some(source), data, &mut buf) {
+            Ok(p) => p,
+            Err(TunnResult::WriteToNetwork(cookie)) => match from {
+                Ok(to) => return self.out.udp(cookie, to),
+                Err(id) => return drop(self.out.link.try_send(Frame::Packet(id, cookie.to_vec()))),
+            },
+            Err(_) => return,
+        };
+        let (id, is_next, confirms) = match packet {
+            Packet::HandshakeInit(init) => {
                 let Ok(h) = parse_handshake_anon(&self.key, &self.public, &init) else { return };
                 let Some(p) = self.peers.values().find(|p| *p.key.as_bytes() == h.peer_static_public) else { return };
                 (p.id, p.next.is_some(), false)
             }
-            Ok(Packet::HandshakeResponse(p)) => self.whose(p.receiver_idx, true),
-            Ok(Packet::PacketCookieReply(p)) => self.whose(p.receiver_idx, false),
-            Ok(Packet::PacketData(p)) => self.whose(p.receiver_idx, true),
-            Err(_) => return,
+            Packet::HandshakeResponse(p) => self.whose(p.receiver_idx, true),
+            Packet::PacketCookieReply(p) => self.whose(p.receiver_idx, false),
+            Packet::PacketData(p) => self.whose(p.receiver_idx, true),
         };
         if data[0] != 4 {
             self.tend(id); // a tunnel only knows the time from its last tick, and would date the new key by that
         }
-        let me = self.slot.map(tun::ip);
-        let (exit, offering) = (self.exit() == Some(id), self.state.offer_exit);
+        let me = self.memory.slot.map(tun::ip);
+        let (exit, offering) = (self.exit() == Some(id), self.tun.offering_exit());
         let Some(p) = self.peers.get_mut(&id) else { return };
         let Some(w) = (if is_next { &mut p.next } else { &mut p.cur }) else { return };
-        let mut buf = vec![0; data.len().max(256) + 32];
         let mut input = data;
         loop {
-            match w.tunn.decapsulate(None, input, &mut buf) {
+            match w.tunn.decapsulate(Some(source), input, &mut buf) {
                 TunnResult::WriteToNetwork(d) => {
                     self.out.wg(id, &p.path, d);
                     input = &[]; // it may have more to send
@@ -561,8 +714,8 @@ impl Node {
                 TunnResult::WriteToTunnelV4(packet, src) => {
                     let Some((_, dst)) = ipv4(packet) else { return };
                     let from_it = src == tun::ip(p.slot);
-                    let to_me = Some(dst) == me && (from_it || (exit && tun::slot(src).is_none()));
-                    let through_me = offering && from_it && tun::slot(dst).is_none();
+                    let to_me = Some(dst) == me && (from_it || (exit && on_the_internet(src)));
+                    let through_me = offering && from_it && on_the_internet(dst);
                     if to_me || through_me {
                         match self.resolver.from_exit(packet) {
                             Some(answer) => self.tun.send(&answer),
@@ -588,7 +741,6 @@ impl Node {
                 self.by_index.remove(&old.index);
             }
             let waiting = std::mem::take(&mut p.waiting);
-            let mut buf = [0; 2048];
             for packet in waiting {
                 if let Some(w) = &mut p.cur
                     && let TunnResult::WriteToNetwork(d) = w.tunn.encapsulate(&packet, &mut buf)
@@ -626,8 +778,9 @@ impl Node {
     }
 
     fn signal(&self, to: u64, s: &Signal) {
+        let Some(p) = self.peers.get(&to) else { return };
         let s = serde_json::to_vec(s).expect("a signal serializes");
-        let _ = self.out.link.try_send(Frame::Signal(to, crypto::seal(&self.signal_key, &proto::signal_aad(self.state.id, to), &s)));
+        let _ = self.out.link.try_send(Frame::Signal(to, crypto::seal(&p.pair, &proto::signal_aad(self.state.id, to), &s)));
     }
 
     fn on_signal(&mut self, from: u64, s: Signal) {
@@ -635,7 +788,9 @@ impl Node {
         let Some(p) = self.peers.get_mut(&from) else { return };
         match s {
             Signal::Want if me < from => self.negotiate(from),
-            Signal::Offer { key } if me > from => {
+            // One that is played again would replace a key that is about to be used.
+            Signal::Offer { key } if me > from && older(p.answered, TICK) => {
+                p.answered = Some(Instant::now());
                 if let Some((ct, psk)) = crypto::answer(&self.network, (from, me), &key) {
                     self.new_tunnel(from, psk);
                     self.signal(from, &Signal::Answer { ct });
@@ -645,7 +800,7 @@ impl Node {
                 let Some(psk) = p.offer.take().and_then(|(o, _)| o.finish(&self.network, (me, from), &ct)) else { return };
                 self.new_tunnel(from, psk);
                 let p = self.peers.get_mut(&from).expect("looked up above");
-                let mut buf = [0; 256];
+                let mut buf = [0; BUF];
                 if let Some(w) = &mut p.next
                     && let TunnResult::WriteToNetwork(d) = w.tunn.format_handshake_initiation(&mut buf, false)
                 {
@@ -667,10 +822,12 @@ impl Node {
 
     fn new_tunnel(&mut self, id: u64, psk: Key) {
         let Some(p) = self.peers.get_mut(&id) else { return };
+        while self.by_index.contains_key(&self.next_index) {
+            self.next_index = (self.next_index + 1) & 0xff_ffff; // WireGuard keeps the low byte of the 32 for itself
+        }
         let index = self.next_index;
-        self.next_index = (index + 1) & 0xff_ffff; // WireGuard keeps the low byte of the 32 for itself
         self.by_index.insert(index, id);
-        let tunn = Tunn::new(self.key.clone(), p.key, Some(psk), None, index, None);
+        let tunn = Tunn::new(self.key.clone(), p.key, Some(psk), None, index, Some(self.limiter.clone()));
         if let Some(old) = p.next.replace(Wg { tunn, index, since: Instant::now() }) {
             self.by_index.remove(&old.index);
         }
@@ -681,9 +838,10 @@ impl Node {
     fn ask_address(&mut self) {
         self.asked = Some(Instant::now());
         if let Some(server) = self.server_udp {
+            self.question = crypto::random();
             let mut q = [0; 64];
             q[0] = proto::WHOAMI;
-            q[1..9].copy_from_slice(&crypto::random::<8>());
+            q[1..9].copy_from_slice(&self.question);
             self.out.udp(&q, server);
         }
     }
@@ -723,17 +881,22 @@ impl Node {
         }
     }
 
+    /// Sealed twice: inside for this pair, so that no other device can send it; outside for the network, around the id
+    /// that says which pair.
     fn probe(&self, kind: u8, id: u64, nonce: u64, to: SocketAddr) {
-        let body = [&[kind][..], &self.state.id.to_be_bytes(), &id.to_be_bytes(), &nonce.to_be_bytes()].concat();
-        self.out.udp(&[&[proto::PROBE], &crypto::seal(&self.probe_key, b"", &body)[..]].concat(), to);
+        let (Some(p), me) = (self.peers.get(&id), self.state.id) else { return };
+        let inner = crypto::seal(&p.pair, &proto::probe_aad(me, id), &[&[kind][..], &nonce.to_be_bytes()].concat());
+        let outer = crypto::seal(&self.probe_key, b"", &[&me.to_be_bytes()[..], &inner].concat());
+        self.out.udp(&[&[proto::PROBE], &outer[..]].concat(), to);
     }
 
     fn on_probe(&mut self, sealed: &[u8], from: SocketAddr) {
-        let Some(body) = crypto::open(&self.probe_key, b"", sealed).filter(|b| b.len() == 25) else { return };
-        let word = |i: usize| u64::from_be_bytes(body[i..i + 8].try_into().expect("8 bytes"));
-        let (id, to, nonce) = (word(1), word(9), word(17));
-        let Some(p) = self.peers.get_mut(&id).filter(|_| to == self.state.id) else { return };
-        if body[0] == 0 {
+        let Some(outer) = crypto::open(&self.probe_key, b"", sealed) else { return };
+        let Some((id, inner)) = outer.split_first_chunk().map(|(id, inner)| (u64::from_be_bytes(*id), inner)) else { return };
+        let Some(p) = self.peers.get_mut(&id) else { return };
+        let Some(body) = crypto::open(&p.pair, &proto::probe_aad(id, self.state.id), inner) else { return };
+        let Some((kind, nonce)) = body.split_first().and_then(|(k, n)| Some((*k, u64::from_be_bytes(n.try_into().ok()?)))) else { return };
+        if kind == 0 {
             let known = p.path.candidates.contains(&from);
             // It got through to us from an address nobody told us of: its NAT opened a new port. Try that way back.
             if !known && p.path.direct.is_none() && p.path.candidates.len() < 32 {
@@ -743,6 +906,9 @@ impl Node {
             return self.probe(1, id, nonce, from);
         }
         let Some((_, at)) = p.path.pings.remove(&nonce).filter(|(to, _)| *to == from) else { return };
+        if !older(p.path.shunned, SHUN) {
+            return;
+        }
         let rtt = at.elapsed();
         match &mut p.path.direct {
             Some((addr, best)) if *addr == from => *best = (*best * 3 + rtt) / 4,
@@ -791,12 +957,46 @@ impl Node {
             self.reload();
         }
         self.route();
+        // A phone's app takes it from here, but not while that would let traffic out.
+        if self.tun.is_phone()
+            && self.state.exit.is_none()
+            && let Some(why) = self.signed_out.take()
+        {
+            self.end = Some(why);
+        }
+        // Another program may have undone it: a network manager, a firewall, another VPN.
+        if !self.tun.is_phone() && !self.checking && older(self.last_check, Duration::from_secs(5)) {
+            self.last_check = Some(Instant::now());
+            let (check, tell) = (self.tun.check(), self.checked.clone());
+            self.checking = std::thread::Builder::new().spawn(move || tell.try_send(check())).is_ok();
+        }
+        while let Ok((ours, exit)) = self.checks.try_recv() {
+            self.checking = false;
+            // What can't be done now is tried again every minute.
+            if (!ours && self.failed.is_none()) || self.failed.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
+                eprintln!("setting up the protection from other networks again");
+                self.protect();
+            }
+            if self.tun.using_exit() && (!exit || !self.exit_error.is_empty()) {
+                if self.exit_error.is_empty() {
+                    eprintln!("setting up the exit again: something else undid it");
+                }
+                self.set_exit();
+            }
+        }
+        if std::mem::take(&mut self.learned) {
+            self.remember();
+        }
         self.peers.keys().copied().collect::<Vec<_>>().into_iter().for_each(|id| self.tend(id));
         if self.dirty || older(self.wrote, Duration::from_secs(3)) {
             (self.dirty, self.wrote) = (false, Some(Instant::now()));
             let names = self.names();
-            let list: Vec<_> = names.iter().map(|(id, n)| (self.peers.get(id).map(|p| p.slot).or(self.slot), n)).collect();
-            self.tun.set_names(&list.into_iter().filter_map(|(s, n)| Some((tun::ip(s?), n.clone()))).collect::<Vec<_>>());
+            let slot = |id: &u64| self.peers.get(id).map(|p| p.slot).or(self.memory.slot);
+            let mut hosts: Vec<_> = names.iter().filter_map(|(id, n)| Some((tun::ip(slot(id)?), n.clone()))).collect();
+            // A name that two devices want leads nowhere, rather than to whatever a DNS server says.
+            let nobody: BTreeSet<_> = names.values().filter_map(|n| Some((tun::ip(0), n.split_once("--")?.0.into()))).collect();
+            hosts.extend(nobody);
+            self.tun.set_names(&hosts);
             self.write_status();
         }
     }
@@ -824,7 +1024,7 @@ impl Node {
 
     fn tend(&mut self, id: u64) {
         let Some(p) = self.peers.get_mut(&id) else { return };
-        let mut buf = [0; 2048];
+        let mut buf = [0; BUF];
         for slot in [&mut p.cur, &mut p.next] {
             let Some(w) = slot else { continue };
             match w.tunn.update_timers(&mut buf) {
@@ -853,7 +1053,12 @@ impl Node {
         let mut ping = None;
         let mut look = false;
         if let Some((addr, _)) = p.path.direct {
-            if older(p.path.last_pong, PING * 3) {
+            if silent {
+                // Pings come back but traffic doesn't: whoever is on that path is choosing what gets through.
+                p.path.direct = None;
+                p.path.shunned = Some(Instant::now());
+                self.dirty = true;
+            } else if older(p.path.last_pong, PING * 3) {
                 p.path.direct = None;
                 p.path.since = Some(Instant::now());
                 self.dirty = true;
@@ -894,7 +1099,15 @@ impl Node {
                     }
                     self.dirty = true;
                 }
-                Ok(_) => self.end = Some("this device signed in again, so starting over".into()), // the service manager restarts us
+                // Another login, or a logout: what was chosen before goes with it. The service manager restarts us.
+                Ok(new) => {
+                    self.state.exit = new.exit;
+                    self.end = Some("this device signed in again, so starting over".into());
+                }
+                Err(_) if changed.is_none() => {
+                    self.state.exit = None;
+                    self.end = Some("this device signed out".into());
+                }
                 Err(e) => self.note = e.to_string(),
             }
         }
@@ -909,15 +1122,10 @@ impl Node {
         }
     }
 
-    /// Turns the way through the exit on or off, once there is a reason to.
+    /// On from the moment it's chosen until `riftdoor exit off`, whether or not the exit and the server are there.
     fn route(&mut self) {
-        // Once on, it stays on while the exit or the server is away: traffic waits rather than going out in the open.
-        let want = self.state.exit.is_some() && (self.exit().is_some() || self.tun.using_exit());
-        if want != self.tun.using_exit() {
-            if let Err(e) = self.tun.use_exit(want) {
-                return self.tun_failed(&e.to_string());
-            }
-            tun::bypass(&(&self.out.udp).into(), self.out.v6);
+        if self.end.is_none() && self.state.exit.is_some() != self.tun.using_exit() {
+            self.set_exit();
             if !self.tun.is_phone() {
                 self.kick.notify_one(); // the server's connection too, which a phone's system keeps outside anyway
             }
@@ -948,35 +1156,44 @@ impl Node {
         found
     }
 
-    /// A name of its own for every device, ours too: lowercase, with a number where two would be the same.
+    /// A name of its own for every device, ours too. Where two chose the same, neither gets it: each has the end of its
+    /// address behind it, which `clean_name` never gives, so nobody can take another's name by choosing it.
     fn names(&self) -> BTreeMap<u64, String> {
-        let me = (self.state.id, &self.state.name);
-        let mut all: Vec<_> = self.peers.values().map(|p| (p.id, &p.record.name)).chain([me]).collect();
-        all.sort();
-        let (mut used, mut out) = (std::collections::HashSet::new(), BTreeMap::new());
-        for (id, name) in all {
-            let base = clean_name(name);
-            let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}-{n}") }).find(|n| !used.contains(n)).expect("endless");
-            used.insert(name.clone());
-            out.insert(id, name);
+        let me = (self.state.id, clean_name(&self.state.name), self.memory.slot.unwrap_or_default());
+        let all: Vec<_> = self.peers.values().map(|p| (p.id, clean_name(&p.record.name), p.slot)).chain([me]).collect();
+        let same = |name: &String| all.iter().filter(|(_, n, _)| n == name).count() > 1;
+        all.iter().map(|(id, n, slot)| (*id, if same(n) { format!("{n}--{}-{}", slot >> 8, slot & 255) } else { n.clone() })).collect()
+    }
+
+    /// Why the exit that was chosen isn't carrying traffic, if one was and it isn't.
+    fn exit_problem(&self) -> String {
+        if self.state.exit.is_none() {
+            return String::new();
         }
-        out
+        if !self.exit_error.is_empty() {
+            return format!("the exit can't be used, and traffic may be going out in the open: {}", self.exit_error);
+        }
+        if self.exit().is_none_or(|id| !self.peers[&id].online) {
+            return "the exit is away, so internet traffic is blocked until it's back, or until `riftdoor exit off`".into();
+        }
+        String::new()
     }
 
     fn write_status(&mut self) {
-        let names = self.names();
+        let (names, exit_problem) = (self.names(), self.exit_problem());
         let mut devices: Vec<_> = self
             .peers
             .values()
             .map(|p| Device {
                 id: p.id,
+                key: p.key.to_bytes(),
                 name: names[&p.id].clone(),
                 ip: tun::ip(p.slot),
                 online: p.online,
                 exit: p.record.exit,
-                using_exit: self.state.exit == Some(p.id),
+                using_exit: self.state.exit == Some(p.key.to_bytes()) && exit_problem.is_empty(),
                 path: match (&p.path.direct, &p.cur) {
-                    (Some((a, rtt)), Some(_)) => format!("direct {a} {:.1} ms", rtt.as_secs_f64() * 1000.0),
+                    (Some((_, rtt)), Some(_)) => format!("direct {:.1} ms", rtt.as_secs_f64() * 1000.0),
                     (None, Some(_)) if !older(p.last_use, IDLE) => "relay".into(),
                     _ => String::new(),
                 },
@@ -985,8 +1202,17 @@ impl Node {
             })
             .collect();
         devices.sort_by_key(|d| d.ip);
-        let ip = self.slot.map(tun::ip);
-        let status = Status { connected: self.connected, name: names[&self.state.id].clone(), ip, note: self.note.clone(), devices };
+        let status = Status {
+            connected: self.connected,
+            name: names[&self.state.id].clone(),
+            ip: self.memory.slot.map(tun::ip),
+            note: self.note.clone(),
+            network: fingerprint(&self.network),
+            exit_problem,
+            unprotected: self.unprotected.clone(),
+            strangers: self.strangers.iter().copied().collect(),
+            devices,
+        };
         if status != self.last_status {
             let body = serde_json::to_vec(&status).expect("a status serializes");
             if let Err(e) = state::write(&self.dir, "status.json", &body, 0o644) {
@@ -1001,6 +1227,14 @@ impl Node {
 fn ipv4(p: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
     let at = |i: usize| <[u8; 4]>::try_from(&p[i..i + 4]).map(Ipv4Addr::from).ok();
     (p.len() >= 20 && p[0] >> 4 == 4).then(|| Some((at(12)?, at(16)?)))?
+}
+
+/// What an exit passes on. Not its own local network, nor what only it should reach, such as a cloud provider's metadata
+/// service at 169.254.169.254.
+fn on_the_internet(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let special = ip.is_private() || ip.is_loopback() || ip.is_link_local() || a == 0 || a >= 224;
+    !special && !matches!((a, b, c), (100, 64..=127, _) | (192, 0, 0) | (198, 18..=19, _))
 }
 
 /// Not an address inside a tunnel, ours or Tailscale's: a path through those would go in circles.
@@ -1051,6 +1285,27 @@ mod tests {
         let mut p = [0x45; 20];
         p[12..20].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
         assert_eq!(ipv4(&p), Some((Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2))));
+    }
+
+    #[test]
+    fn exits_lead_to_the_internet_only() {
+        for a in ["1.1.1.1", "100.63.0.1", "100.128.0.1", "172.32.0.1", "198.17.0.1", "223.0.0.1"] {
+            assert!(on_the_internet(a.parse().unwrap()), "{a}");
+        }
+        for a in [
+            "10.213.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.100.1.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!on_the_internet(a.parse().unwrap()), "{a}");
+        }
     }
 
     #[test]

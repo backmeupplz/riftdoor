@@ -38,25 +38,45 @@ pub fn parse_server(url: &str) -> Result<(bool, String, u16)> {
     Ok((tls, host.into(), port))
 }
 
-/// `known` keeps the server's last addresses: with an exit in use, looking its name up again may need the very tunnel
-/// this connection is there to set up.
+/// `known` keeps the addresses where the server answered, the last one first: with an exit in use, looking its name up
+/// again may need the very tunnel this connection is there to set up. Not what a lookup says, which may be anything.
 pub async fn connect(server: &str, known: &mut Vec<SocketAddr>) -> Result<Link> {
     let (tls, host, port) = parse_server(server)?;
+    let mut all = known.clone();
     match timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port))).await {
-        Ok(Ok(found)) => *known = found.collect(),
+        Ok(Ok(found)) => {
+            all = merge(known, found);
+        }
         Ok(Err(e)) if known.is_empty() => return Err(format!("{host}: {e}").into()),
         Err(_) if known.is_empty() => return Err(format!("{host}: looking up its address took too long").into()),
         _ => {}
     }
     let mut last: Box<dyn std::error::Error + Send + Sync> = format!("{host} has no address").into();
-    for &addr in known.iter() {
+    for addr in all {
         match timeout(Duration::from_secs(10), open(tls, &host, addr)).await {
-            Ok(Ok(link)) => return Ok(link),
+            Ok(Ok(link)) => {
+                known.retain(|a| *a != addr);
+                known.insert(0, addr);
+                known.truncate(8);
+                return Ok(link);
+            }
             Ok(Err(e)) => last = format!("{host} ({addr}): {e}").into(),
             Err(_) => last = format!("{host} ({addr}): no answer").into(),
         }
     }
     Err(last)
+}
+
+/// The address that last worked stays first, whatever the lookup says: a local network answers those, and could push it
+/// out with made-up ones.
+fn merge(known: &[SocketAddr], found: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut all: Vec<SocketAddr> = Vec::new();
+    for a in known.first().copied().into_iter().chain(found).chain(known.iter().copied()) {
+        if all.len() < 8 && !all.contains(&a) {
+            all.push(a);
+        }
+    }
+    all
 }
 
 async fn open(tls: bool, host: &str, addr: SocketAddr) -> Result<Link> {
@@ -82,7 +102,7 @@ async fn open(tls: bool, host: &str, addr: SocketAddr) -> Result<Link> {
     w.flush().await?;
     let head = proto::read_head(&mut r).await?;
     if head.split(' ').nth(1) != Some("101") {
-        return Err(format!("this isn't a Riftdoor server (it answered \"{}\")", head.lines().next().unwrap_or("")).into());
+        return Err(format!("this isn't a Riftdoor server (it answered \"{}\")", proto::plain(head.lines().next().unwrap_or(""))).into());
     }
     Ok(Link { r, w, addr })
 }
@@ -102,8 +122,8 @@ impl Link {
 }
 
 pub enum Event {
-    /// Connected and signed in; the device list follows. The server's address, for its UDP port.
-    Up(SocketAddr),
+    /// Connected and signed in; the device list follows. The server's address, for its UDP port, and all it has.
+    Up(SocketAddr, Vec<SocketAddr>),
     Down(String),
     Frame(Frame),
     SignedOut(String),
@@ -118,11 +138,12 @@ const KEEPALIVE: Duration = Duration::from_secs(45);
 pub async fn keep(
     server: String,
     token: Vec<u8>,
+    mut known: Vec<SocketAddr>,
     mut out: mpsc::Receiver<Frame>,
     events: mpsc::Sender<Event>,
     kick: std::sync::Arc<tokio::sync::Notify>,
 ) {
-    let (mut known, mut wait) = (Vec::new(), 1);
+    let mut wait = 1;
     loop {
         let started = Instant::now();
         let link = tokio::select! {
@@ -134,7 +155,7 @@ pub async fn keep(
         };
         let why = match link {
             Ok(link) => tokio::select! {
-                r = talk(link, &token, &mut out, &events) => match r {
+                r = talk(link, &token, &known, &mut out, &events) => match r {
                     Ok(()) => return, // the device stopped listening, or was removed
                     Err(e) => e.to_string(),
                 },
@@ -164,11 +185,11 @@ pub async fn keep(
     }
 }
 
-async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events: &mpsc::Sender<Event>) -> Result<()> {
+async fn talk(link: Link, token: &[u8], known: &[SocketAddr], out: &mut mpsc::Receiver<Frame>, events: &mpsc::Sender<Event>) -> Result<()> {
     let Link { mut r, mut w, addr } = link;
     while out.try_recv().is_ok() {} // meant for the last connection
     proto::write(&mut w, &Frame::Msg(Msg::Hello { token: token.to_vec(), watch: false })).await?;
-    if events.send(Event::Up(addr)).await.is_err() {
+    if events.send(Event::Up(addr, known.to_vec())).await.is_err() {
         return Ok(());
     }
     let read = async {
@@ -208,6 +229,13 @@ async fn talk(link: Link, token: &[u8], out: &mut mpsc::Receiver<Frame>, events:
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_lookup_cant_push_out_the_address_that_works() {
+        let a = |n: u8| std::net::SocketAddr::from(([1, 1, 1, n], 443));
+        assert_eq!(merge(&[a(1), a(2)], (10..30).map(a)), [1, 10, 11, 12, 13, 14, 15, 16].map(a));
+        assert_eq!(merge(&[a(1), a(2)], [a(3), a(1)].into_iter()), [1, 3, 2].map(a));
+    }
+
     /// A connection that only carries traffic one way must not look dead, to us or to the server.
     #[tokio::test(start_paused = true)]
     async fn keepalives_are_on_time_while_busy() {
@@ -215,7 +243,7 @@ mod tests {
         let (r, w) = tokio::io::split(ours);
         let link = Link { r: Box::new(r), w: Box::new(w), addr: "127.0.0.1:1".parse().unwrap() };
         let (events, mut heard) = mpsc::channel(64);
-        let device = talk(link, &[], &mut out, &events);
+        let device = talk(link, &[], &[], &mut out, &events);
         let busy = async {
             while tx.send(Frame::Packet(1, vec![4])).await.is_ok() {
                 sleep(Duration::from_secs(20)).await;
@@ -244,7 +272,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let ((_out, frames), (events, mut heard)) = (mpsc::channel(1), mpsc::channel(64));
         let kick = std::sync::Arc::new(tokio::sync::Notify::new());
-        tokio::spawn(keep(url, Vec::new(), frames, events, kick.clone()));
+        tokio::spawn(keep(url, Vec::new(), Vec::new(), frames, events, kick.clone()));
         tokio::spawn(async move {
             let mut open = Vec::new();
             while let Ok((mut c, _)) = listener.accept().await {
@@ -252,12 +280,12 @@ mod tests {
                 open.push(c);
             }
         });
-        assert!(matches!(heard.recv().await, Some(Event::Up(_))));
+        assert!(matches!(heard.recv().await, Some(Event::Up(..))));
         let changes = async {
             for _ in 0..6 {
                 kick.notify_one();
                 assert!(matches!(heard.recv().await, Some(Event::Down(_))));
-                assert!(matches!(heard.recv().await, Some(Event::Up(_))));
+                assert!(matches!(heard.recv().await, Some(Event::Up(..))));
             }
         };
         timeout(Duration::from_secs(3), changes).await.expect("no waiting in between");

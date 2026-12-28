@@ -96,12 +96,12 @@ pub enum Msg {
     },
     /// Every device has been sent.
     Ready {
-        slot: Option<u16>,
         udp: u16,
     },
     Ok,
     Error {
         code: Code,
+        #[serde(deserialize_with = "plain_text")]
         text: String,
     },
     /// Something a newer version says.
@@ -122,6 +122,15 @@ pub enum Code {
     Other,
 }
 
+/// Text from a server, made safe to print: it can't move the cursor, change colors or go on forever.
+pub fn plain(text: &str) -> String {
+    text.chars().filter(|c| matches!(c, ' '..='~')).take(200).collect()
+}
+
+fn plain_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(plain(&String::deserialize(d)?))
+}
+
 /// What the devices of a network know about each other. Sealed with the network key, so the server can't read or
 /// change it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -137,7 +146,7 @@ pub fn record_aad(id: u64, slot: u16) -> Vec<u8> {
     [&b"record"[..], &id.to_be_bytes(), &slot.to_be_bytes()].concat()
 }
 
-/// From one device to another through the server, sealed with the network key.
+/// From one device to another through the server, sealed with the pair's key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Signal {
@@ -157,6 +166,10 @@ pub enum Signal {
 
 pub fn signal_aad(from: u64, to: u64) -> Vec<u8> {
     [&b"signal"[..], &from.to_be_bytes(), &to.to_be_bytes()].concat()
+}
+
+pub fn probe_aad(from: u64, to: u64) -> Vec<u8> {
+    [&b"probe"[..], &from.to_be_bytes(), &to.to_be_bytes()].concat()
 }
 
 impl Frame {
@@ -265,6 +278,12 @@ mod tests {
         }
         assert!(read(&mut &[0, 0, 0, 2, 1, 9][..]).await.is_err(), "too short for an id");
         assert!(read(&mut &[255, 255, 255, 255, 0][..]).await.is_err(), "too long");
+    }
+
+    #[test]
+    fn server_text_is_only_text() {
+        let m = r#"{"t":"error","code":"other","text":"\u001b[2J\u009b1mhi\r\u202e there"}"#;
+        assert_eq!(serde_json::from_str::<Msg>(m).unwrap(), Msg::Error { code: Code::Other, text: "[2J1mhi there".into() });
     }
 
     #[test]

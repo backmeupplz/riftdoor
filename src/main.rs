@@ -1,7 +1,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use riftdoor::account::{self, SignIn, ask, change, find, need_code, read_status};
+use riftdoor::account::{self, SignIn, ask, change, find, keys, need_code, read_status};
 use riftdoor::proto::Msg;
 use riftdoor::state::{self, State};
 use riftdoor::{Result, crypto, node, server, tun};
@@ -65,7 +65,20 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         ["login", ref rest @ ..] if rest.len() < 2 => sign_in(&dir, false, rest.first().copied(), server, name).await,
         ["up"] => {
             state::load(&dir)?;
+            // A crash must not leave the keys in a file.
+            #[cfg(unix)]
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_CORE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 })
+            };
             node::run(dir, tun::Tun::create()?, stopped()).await
+        }
+        // Not in the help: the service runs it before the machine has a network.
+        ["guard"] => {
+            if state::load(&dir)?.exit.is_some() {
+                tun::block()
+            } else {
+                Ok(())
+            }
         }
         ["install"] => {
             state::load(&dir)?;
@@ -73,50 +86,72 @@ async fn run(mut args: Vec<String>) -> Result<()> {
             println!("Riftdoor is running, and will start with this machine. See `riftdoor status`.");
             Ok(())
         }
-        ["uninstall"] => service(false),
+        ["uninstall"] => {
+            service(false)?;
+            tun::leave_exit()
+        }
         ["status"] => status(&dir),
-        ["exit", "off"] => account::use_exit(&dir, None),
-        ["exit", name] => account::use_exit(&dir, Some(name)),
+        ["exit", "off"] => {
+            account::use_exit(&dir, None)?;
+            tun::leave_exit() // in case Riftdoor isn't running
+        }
+        ["exit", name] => {
+            account::use_exit(&dir, Some(name))?;
+            let mut why = String::new();
+            for _ in 0..40 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let s = read_status(&dir)?;
+                if s.devices.iter().any(|d| d.using_exit && Some(d.key) == state::load(&dir).ok().and_then(|s| s.exit)) {
+                    println!("Internet traffic now goes through {name}, or nowhere until `riftdoor exit off`.");
+                    return Ok(());
+                }
+                why = s.exit_problem;
+            }
+            Err(if why.is_empty() { "chosen, but Riftdoor isn't running: traffic goes out in the open until it is".into() } else { why.into() })
+        }
         ["offer-exit", on @ ("on" | "off")] => change(&dir, |s| s.offer_exit = on == "on"),
         ["name", name] => change(&dir, |s| s.name = name.into()),
         ["remove", name] => {
-            let (s, d) = (state::load(&dir)?, find(&dir, name)?);
-            ask(&s, Msg::Remove { id: d.id }).await?;
-            println!("Removed {}. If it was lost or stolen, change your password too.", d.name);
+            let s = state::load(&dir)?;
+            let stranger = name.parse().ok().filter(|id| read_status(&dir).is_ok_and(|s| s.strangers.contains(id)));
+            let id = if let Some(id) = stranger { id } else { find(&dir, name)?.id };
+            ask(&dir, &s, Msg::Remove { id }).await?;
+            println!("Removed {name}. If it was lost or stolen, or never yours, change your password too.");
             Ok(())
         }
         ["logout"] => {
-            account::log_out(&dir).await?;
-            let _ = service(false);
-            Ok(())
+            if let Some(why) = account::log_out(&dir).await? {
+                eprintln!("The server didn't confirm it ({why}). If another device still lists this one, remove it there.");
+            }
+            clean(&dir)
         }
         ["password"] => {
             let s = state::load(&dir)?;
             let old = password("Current password: ")?;
             let new = new_password()?;
-            let (old, new) = (crypto::password_keys(&s.email, &old), crypto::password_keys(&s.email, &new));
+            let (old, new) = (keys(&s, &old)?, keys(&s, &new)?);
             let sealed = crypto::seal(&new.wrap, b"network", &s.network);
-            with_code(&s, |code| Msg::Password { auth: old.auth.into(), code, new_auth: new.auth.into(), sealed: sealed.clone() }).await?;
-            println!("Password changed. Your devices stay signed in.");
+            with_code(&dir, &s, |code| Msg::Password { auth: old.auth.into(), code, new_auth: new.auth.into(), sealed: sealed.clone() }).await?;
+            println!("Password changed. The devices in `riftdoor status` stay signed in, so remove any that isn't yours.");
             Ok(())
         }
         ["2fa", "on"] => {
             let s = state::load(&dir)?;
-            let auth = crypto::password_keys(&s.email, &password("Password: ")?).auth.to_vec();
+            let auth = keys(&s, &password("Password: ")?)?.auth.to_vec();
             let secret = crypto::random::<20>().to_vec();
             let key = base32(&secret);
             println!(
                 "Add this key to your authenticator app:\n\n  {key}\n\nor open this on your phone:\n\n  otpauth://totp/Riftdoor:{}?secret={key}&issuer=Riftdoor\n",
                 s.email
             );
-            ask(&s, Msg::TwoFactor { auth, secret, code: line("The code it shows: ")? }).await?;
+            ask(&dir, &s, Msg::TwoFactor { auth, secret, code: line("The code it shows: ")? }).await?;
             println!("Two-factor login is on. Keep that key somewhere safe: without it or a signed-in device, nobody can let you back in.");
             Ok(())
         }
         ["2fa", "off"] => {
             let s = state::load(&dir)?;
-            let auth = crypto::password_keys(&s.email, &password("Password: ")?).auth.to_vec();
-            ask(&s, Msg::TwoFactor { auth, secret: vec![], code: line("Two-factor code: ")? }).await?;
+            let auth = keys(&s, &password("Password: ")?)?.auth.to_vec();
+            ask(&dir, &s, Msg::TwoFactor { auth, secret: vec![], code: line("Two-factor code: ")? }).await?;
             println!("Two-factor login is off.");
             Ok(())
         }
@@ -130,7 +165,7 @@ async fn run(mut args: Vec<String>) -> Result<()> {
                 }
                 account::delete(&dir, &password, Some(line("Two-factor code: ")?)).await?;
             }
-            let _ = service(false);
+            clean(&dir)?;
             println!("Deleted.");
             Ok(())
         }
@@ -145,6 +180,14 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         }
         _ => Err(format!("I don't know `riftdoor {}`. See `riftdoor help`.", words.join(" ")).into()),
     }
+}
+
+/// Leaves nothing of the account on this device, nor of its traffic held back. Again, since the service writes its status
+/// until it stops.
+fn clean(dir: &Path) -> Result<()> {
+    let _ = service(false);
+    account::forget(dir)?;
+    tun::leave_exit()
 }
 
 async fn stopped() {
@@ -173,7 +216,10 @@ async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<Stri
         }
         r => r?,
     };
-    println!("Signed in as \"{name}\". Now run: sudo riftdoor install");
+    println!("Signed in as \"{name}\" to network {}. Now run: sudo riftdoor install", node::fingerprint(&state::load(dir)?.network));
+    if !new {
+        println!("`riftdoor status` on your other devices must show the same network. If it doesn't, don't trust the server.");
+    }
     if new {
         println!("Nobody can reset your password, us included: it's what unlocks your network. Keep it in a password manager.");
     }
@@ -217,9 +263,9 @@ fn new_password() -> Result<String> {
 }
 
 /// `ask`, and again with a two-factor code if the account has one.
-async fn with_code(s: &State, m: impl Fn(Option<String>) -> Msg) -> Result<()> {
-    match ask(s, m(None)).await {
-        Err(e) if need_code(&*e) => ask(s, m(Some(line("Two-factor code: ")?))).await,
+async fn with_code(dir: &Path, s: &State, m: impl Fn(Option<String>) -> Msg) -> Result<()> {
+    match ask(dir, s, m(None)).await {
+        Err(e) if need_code(&*e) => ask(dir, s, m(Some(line("Two-factor code: ")?))).await,
         r => r,
     }
 }
@@ -241,6 +287,18 @@ fn status(dir: &Path) -> Result<()> {
             about.push(format!("{} sent, {} received", size(d.sent), size(d.received)));
         }
         println!("{:<24} {:<15} {}", d.name, d.ip, about.join(", "));
+    }
+    println!("network {}", s.network);
+    for id in s.strangers {
+        println!(
+            "WARNING: device {id} is signed in to your account but isn't part of this network, or has an address that was another device's. `riftdoor remove {id}`, and if it isn't yours, change your password. If it is, sign it in again."
+        );
+    }
+    if !s.unprotected.is_empty() {
+        println!("WARNING: some protection from other networks this device is on is missing: {}", s.unprotected);
+    }
+    if !s.exit_problem.is_empty() {
+        println!("WARNING: {}", s.exit_problem);
     }
     Ok(())
 }
@@ -264,10 +322,29 @@ fn command(program: &str, args: &[&str]) -> Result<()> {
     if ok { Ok(()) } else { Err(format!("`{program} {}` failed", args.join(" ")).into()) }
 }
 
+/// The file the system will run as root: this one, or a copy if anyone but root could change it, as with Homebrew's.
+#[cfg(unix)]
+fn program() -> Result<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    if exe.ancestors().all(|p| p.metadata().is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)) {
+        return Ok(exe);
+    }
+    let dir = state::dir();
+    state::write(&dir, "riftdoor", &std::fs::read(&exe)?, 0o755)?;
+    println!("Running a copy of {}, which others than root can change. After an update, run `sudo riftdoor install` again.", exe.display());
+    Ok(dir.canonicalize()?.join("riftdoor"))
+}
+
+#[cfg(not(unix))]
+fn program() -> Result<std::path::PathBuf> {
+    Ok(std::env::current_exe()?.canonicalize()?)
+}
+
 /// Has the system run `riftdoor up`: systemd on Linux, launchd on a Mac.
 fn service(on: bool) -> Result<()> {
-    let exe = std::env::current_exe()?.canonicalize()?;
-    let exe = exe.to_str().ok_or("riftdoor is in a folder with an unusual name")?;
+    let exe = if on { program()? } else { Default::default() };
+    let exe = exe.to_str().filter(|e| !e.contains(['"', '\\', '%', '$', '<', '&'])).ok_or("riftdoor is in a folder with an unusual name")?;
     let root = |e: std::io::Error| format!("{e} (run this with sudo)");
     if cfg!(target_os = "macos") {
         let path = "/Library/LaunchDaemons/com.riftdoor.plist";
@@ -301,9 +378,17 @@ fn service(on: bool) -> Result<()> {
         }
         return Ok(());
     }
+    // Before the network, so that nothing gets out in the open first when an exit is chosen. Without the default
+    // dependencies, or systemd would find a circle where cloud-init runs (it comes before those, and after the network), and
+    // leave out one of us. It may do what it has to as root, and nothing else.
     let unit = format!(
-        "[Unit]\nDescription=Riftdoor private network\nAfter=network-online.target\nWants=network-online.target\n\n\
-         [Service]\nExecStart=\"{exe}\" up\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription=Riftdoor private network\nDefaultDependencies=no\nAfter=local-fs.target\n\
+         Conflicts=shutdown.target\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\n\n\
+         [Service]\nExecStartPre=-\"{exe}\" guard\nExecStart=\"{exe}\" up\nRestart=always\nRestartSec=5\n\
+         CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\nNoNewPrivileges=yes\nProtectSystem=yes\nProtectHome=read-only\nPrivateTmp=yes\n\
+         ProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
+         RestrictNamespaces=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nRestrictSUIDSGID=yes\n\n\
+         [Install]\nWantedBy=multi-user.target\n"
     );
     std::fs::write(path, unit).map_err(root)?;
     command("systemctl", &["daemon-reload"])?;
@@ -325,6 +410,15 @@ async fn serve() -> Result<()> {
         open_signup: var("RIFTDOOR_SIGNUP", "") == "open",
         trust_proxy: var("RIFTDOOR_TRUST_PROXY", "") == "1",
     };
+    // A connection takes a file, and systems start programs with room for 1024 or fewer.
+    #[cfg(unix)]
+    unsafe {
+        let mut files = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) == 0 {
+            files.rlim_cur = files.rlim_max.min(20_000);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &files);
+        }
+    }
     let running = server::start(config).await?;
     println!("listening on http://{} and UDP {}", running.http, running.udp);
     tokio::select! { r = running.task => Ok(r?), _ = stopped() => Ok(()) }

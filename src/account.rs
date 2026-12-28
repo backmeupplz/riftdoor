@@ -82,10 +82,11 @@ pub async fn sign_in(dir: &Path, how: &SignIn) -> Result<String> {
         check_new_password(&how.password)?;
     }
     let (email, code) = (crypto::normal_email(&how.email), how.code.clone());
-    let keys = crypto::password_keys(&email, &how.password);
-    let mut link = connect(server, &mut Vec::new()).await?;
+    let keys = crypto::password_keys(&parse_server(server)?.1, &email, &how.password);
+    let (network, mut servers) = (crypto::random::<32>(), Vec::new());
+    let mut link = connect(server, &mut servers).await?;
     link.send(if how.new {
-        Msg::Signup { email: email.clone(), auth: keys.auth.into(), sealed: crypto::seal(&keys.wrap, b"network", &crypto::random::<32>()) }
+        Msg::Signup { email: email.clone(), auth: keys.auth.into(), sealed: crypto::seal(&keys.wrap, b"network", &network) }
     } else {
         Msg::Login { email: email.clone(), auth: keys.auth.into(), code }
     })
@@ -93,40 +94,56 @@ pub async fn sign_in(dir: &Path, how: &SignIn) -> Result<String> {
     let Msg::Session { token, id, sealed } = fine(link.next().await?)? else {
         return Err("the server gave an answer this version doesn't know".into());
     };
-    let network = crypto::open(&keys.wrap, b"network", &sealed).ok_or("the server sent a network key your password doesn't open")?;
+    // A new network has the key made here. The server could send back an older one that the same password opens.
+    let network = if how.new { Some(network.to_vec()) } else { crypto::open(&keys.wrap, b"network", &sealed) };
+    let network = network.ok_or("the server sent a network key your password doesn't open")?;
     let name = node::clean_name(&how.name);
+    state::remember(dir, &state::Memory { servers, ..Default::default() })?;
     state::save(dir, &node::new_state(server.into(), email, id, token, network, name.clone()))?;
     Ok(name)
 }
 
 /// One request to the server as this device, beside the running one.
-pub async fn ask(s: &State, m: Msg) -> Result<()> {
-    let mut link = connect(&s.server, &mut Vec::new()).await?;
+pub async fn ask(dir: &Path, s: &State, m: Msg) -> Result<()> {
+    let mut link = connect(&s.server, &mut state::memory(dir).servers).await?;
     link.send(Msg::Hello { token: s.token.clone(), watch: true }).await?;
     while !matches!(fine(link.next().await?)?, Msg::Ready { .. }) {}
     link.send(m).await?;
     fine(link.next().await?).map(drop)
 }
 
-/// Removes this device from the account, and the account from this device.
-pub async fn log_out(dir: &Path) -> Result<()> {
+/// Removes this device from the account, and the account from this device. The keys go from here whatever the server says:
+/// what it gives is why the server didn't confirm its part.
+pub async fn log_out(dir: &Path) -> Result<Option<String>> {
     let s = state::load(dir)?;
-    match ask(&s, Msg::Remove { id: s.id }).await {
-        Err(e) if refusal(&*e) != Code::SignedOut => Err(e), // or another device has removed this one already
-        _ => forget(dir),
-    }
+    let asked = ask(dir, &s, Msg::Remove { id: s.id }).await;
+    forget(dir)?;
+    // Or another device has removed this one already.
+    Ok(asked.err().filter(|e| refusal(&**e) != Code::SignedOut).map(|e| e.to_string()))
 }
 
 /// Deletes the account and everything in it.
 pub async fn delete(dir: &Path, password: &str, code: Option<String>) -> Result<()> {
     let s = state::load(dir)?;
-    let auth = crypto::password_keys(&s.email, password).auth.into();
-    ask(&s, Msg::DeleteAccount { auth, code }).await?;
+    let auth = keys(&s, password)?.auth.into();
+    ask(dir, &s, Msg::DeleteAccount { auth, code }).await?;
     forget(dir)
 }
 
-fn forget(dir: &Path) -> Result<()> {
-    Ok(std::fs::remove_file(dir.join("state.json"))?)
+/// The keys that a password makes for the server this device is on.
+pub fn keys(s: &State, password: &str) -> Result<crypto::PasswordKeys> {
+    Ok(crypto::password_keys(&parse_server(&s.server)?.1, &s.email, password))
+}
+
+/// Leaves nothing of the account in the folder.
+pub fn forget(dir: &Path) -> Result<()> {
+    for f in ["state.json", "memory.json", "status.json"] {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{f}: {e}").into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn change(dir: &Path, f: impl FnOnce(&mut State)) -> Result<()> {
@@ -142,7 +159,7 @@ pub fn use_exit(dir: &Path, name: Option<&str>) -> Result<()> {
     if !d.exit {
         return Err(format!("{} doesn't offer an exit: run `riftdoor offer-exit on` there first", d.name).into());
     }
-    change(dir, |s| s.exit = Some(d.id))
+    change(dir, |s| s.exit = Some(d.key))
 }
 
 pub const NOT_RUNNING: &str = "Riftdoor isn't running";
