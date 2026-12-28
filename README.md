@@ -16,7 +16,7 @@ irm https://riftdoor.com/install.ps1 | iex
 
 Before you delete it there, run `riftdoor uninstall`. Otherwise a chosen exit keeps holding traffic back, even after a restart. Windows' own firewall still decides what your other devices reach on this one, so a program there, or even a ping, may need a rule in it.
 
-Every device then reaches the others at `<name>.rift`:
+It's also [in Homebrew, apt, dnf, the AUR, Nix and Scoop](#packages). Every device then reaches the others at `<name>.rift`:
 
 ```sh
 riftdoor status
@@ -34,12 +34,60 @@ ssh me@nas.rift
 
 | | |
 |---|---|
-| Linux (x86-64, ARM64, ARMv7) | Works, and every push tests it end to end: two NATs, the relay, an exit, and leaks |
-| macOS (Apple silicon, Intel) | Command line only. Every push tests the interface, names and an exit; being an exit for others is untested |
+| Linux (x86-64, ARM64, ARMv7) | Works, and every push tests it end to end: two NATs, the relay, an exit, leaks, and the packages |
+| macOS (Apple silicon, Intel) | Command line only. Every push tests the interface, names, using an exit, being one, and running in the background |
 | Windows 10 and 11 (x86-64, ARM64) | Command line only. Every push tests the installer, the service, names and using an exit without leaks, on Windows 11 (ARM64) and Windows Server (x86-64). It can't be an exit for others yet, and WSL 2 and other virtual machines on it can [get around the exit](DESIGN.md#known-limits) |
 | Android, iPhone and iPad | No apps yet. The library for them is there ([include/riftdoor.h](include/riftdoor.h)). Every push tests it on computers, builds it for Android and checks that it compiles for iOS |
 
 It also has no access rules between your devices, no subnet routing, no HTTPS certificates for names, and no IPv6 inside the network. Nobody outside the project has audited it.
+
+## Packages
+
+Whichever you choose, `sudo riftdoor signup` or `login` and then `sudo riftdoor install` are still what puts the device on your network and keeps it there, except on NixOS.
+
+**Homebrew**, on a Mac. The background service has its own copy of the program, so run `sudo riftdoor install` again after an update, and `sudo riftdoor uninstall` before you uninstall the formula.
+
+```sh
+brew install backmeupplz/tap/riftdoor
+```
+
+**Debian, Ubuntu and Raspberry Pi OS** (not on the ARMv6 of the first Raspberry Pi and Pi Zero):
+
+```sh
+sudo install -d /etc/apt/keyrings
+sudo curl -fsSL -o /etc/apt/keyrings/riftdoor.asc https://git.borodutch.com/api/packages/backmeupplz/debian/repository.key
+echo "deb [signed-by=/etc/apt/keyrings/riftdoor.asc] https://git.borodutch.com/api/packages/backmeupplz/debian riftdoor main" | sudo tee /etc/apt/sources.list.d/riftdoor.list
+sudo apt update && sudo apt install riftdoor
+```
+
+**Fedora**:
+
+```sh
+sudo tee /etc/yum.repos.d/riftdoor.repo <<'REPO'
+[riftdoor]
+name=Riftdoor
+baseurl=https://git.borodutch.com/api/packages/backmeupplz/rpm/riftdoor
+repo_gpgcheck=1
+gpgcheck=0
+gpgkey=https://git.borodutch.com/api/packages/backmeupplz/rpm/repository.key
+REPO
+sudo dnf install riftdoor
+```
+
+**Arch Linux**: `riftdoor-bin` in the AUR. Run `sudo riftdoor uninstall` before you remove it.
+
+**Windows**, with [Scoop](https://scoop.sh). `riftdoor signup` or `login` and `riftdoor install` need a terminal opened as administrator. The background service has its own copy here too: `riftdoor install` again after an update, `riftdoor uninstall` before you uninstall it.
+
+```powershell
+scoop bucket add riftdoor https://github.com/backmeupplz/scoop-bucket
+scoop install riftdoor/riftdoor
+```
+
+**NixOS**: add `github:backmeupplz/riftdoor` to your flake's inputs, its `nixosModules.default` to your modules, and `services.riftdoor.enable = true;`. The service is on from then, and joins once you've run `sudo riftdoor signup` or `login`. The module sets NixOS's reverse path filter to `loose`, which using an exit needs. Run `sudo riftdoor exit off` before you turn the module off.
+
+If you had Riftdoor from the install script before, delete `/usr/local/bin/riftdoor` and run `sudo /usr/bin/riftdoor install`, or that copy keeps running. On a Mac, delete it before you install the formula. On Windows, stay with whichever of the two you began with, since the installer's comes first on the PATH.
+
+An update from apt or dnf restarts Riftdoor by itself if it's running. After one from the AUR, run `sudo riftdoor install` again. Removing any package leaves the device's keys in `/var/lib/riftdoor` (`/var/db/riftdoor` on a Mac, `C:\Program Files\Riftdoor` on Windows, with the service's copy of the program); `sudo riftdoor logout` beforehand deletes the keys and takes the device off your account.
 
 ## Run the server
 
@@ -62,6 +110,6 @@ The first account to sign up is the only one there will ever be, unless you chan
 
 ## Work on it
 
-`cargo test` runs a real server and real devices in one process, without root (as an administrator on Windows). `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs, and `tests/e2e.ps1` installs what `packaging/build.sh` made on a Windows machine. `packaging/phone.sh` builds the library for phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
+`cargo test` runs a real server and real devices in one process, without root (as an administrator on Windows). `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs, `tests/packages.sh` installs the packages in some, and `tests/e2e.ps1` installs what `packaging/build.sh` made on a Windows machine. `packaging/phone.sh` builds the library for phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
 
 Questions and feedback: support@borodutch.com. The license is MIT.

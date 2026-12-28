@@ -252,8 +252,16 @@ async fn an_exit_carries_internet_traffic_for_its_own_network_only() {
     }
     assert_eq!(got, Some((a.ip(), b"out".to_vec())));
     while b.receive(Duration::from_millis(100)).await.is_some() {}
-    b.send(out, a.ip(), b"back").await;
-    assert_eq!(a.receive(Duration::from_secs(5)).await, Some((out, b"back".to_vec())));
+    let mut got = None;
+    for _ in 0..20 {
+        b.send(out, a.ip(), b"back").await;
+        got = a.receive(Duration::from_millis(500)).await;
+        if got.is_some() {
+            break;
+        }
+    }
+    assert_eq!(got, Some((out, b"back".to_vec())));
+    while a.receive(Duration::from_millis(100)).await.is_some() {}
     // The exit may answer for the internet, but not for another device.
     b.send(Ipv4Addr::new(10, 213, 9, 9), a.ip(), b"forged").await;
     assert_eq!(a.receive(Duration::from_secs(1)).await, None);
@@ -725,9 +733,14 @@ impl Drop for LetOut {
 
 /// This machine's own interface, routes, names and DNS, with a peer that answers for the whole internet. Needs root, and
 /// changes the routes of the machine it runs on: for CI, or a virtual machine.
-#[tokio::test(flavor = "multi_thread")]
+#[test]
 #[ignore = "needs root and changes routes"]
-async fn the_real_interface() {
+fn the_real_interface() {
+    let _let_out = LetOut; // after the runtime, whose end stops Riftdoor, and that leaves traffic blocked
+    tokio::runtime::Runtime::new().unwrap().block_on(real_interface())
+}
+
+async fn real_interface() {
     // How each system looks up its resolvers and names, and gets a route to 1.1.1.1 of its own, as a hostile network hands out.
     let [dns, names, around, back] = match std::env::consts::OS {
         "macos" => [
@@ -777,7 +790,6 @@ async fn the_real_interface() {
         let (dir, tun) = (real.dir.clone(), Tun::create().unwrap());
         (stop, tokio::spawn(async move { node::run(dir, tun, async { drop(stopped.await) }).await.unwrap() }))
     };
-    let _let_out = LetOut;
     let (stop, running) = start(&real);
     // The peer answers nothing but pings, so whatever `open` reaches, it reached in the open. 203.0.113.0/24 is for
     // documentation: nothing on the internet answers there, so only the exit can.
@@ -856,6 +868,44 @@ async fn the_real_interface() {
         let mac = cfg!(target_os = "macos");
         until(true, if mac { "pfctl -a com.apple/riftdoor -F all" } else { "iptables -F INPUT" }).await;
         until(true, if mac { "pfctl -a com.apple/riftdoor -s rules | grep 10.213" } else { "iptables -S INPUT | grep 10.213" }).await;
+
+        // The other way around: this machine is the exit, and a real server on the internet has to answer through it.
+        let mut guest = net.device("guest", net.say(login(&keys().auth, None)).await, &network);
+        guest.until("saw the exit-to-be", |s| s.ip.is_some() && s.devices.iter().any(|d| d.name == "real" && d.online)).await;
+        let answered = async |guest: &Device, tries: usize| {
+            let port = 0xd000 | u16::from_be_bytes(crypto::random()) >> 4;
+            let to = SocketAddrV4::new(Ipv4Addr::new(9, 9, 9, 9), 53);
+            let query = dns::packet(SocketAddrV4::new(guest.ip(), port), to, &question("one.one.one.one", 1));
+            for _ in 0..tries {
+                guest.nic.as_ref().unwrap().send(&query).await.unwrap();
+                while let Some((src, body)) = guest.receive(Duration::from_secs(1)).await {
+                    assert_eq!((src, &body[..2]), (*to.ip(), &[0, 53][..]));
+                    if body[2..4] == port.to_be_bytes() {
+                        return true; // and not a late answer to an earlier one
+                    }
+                }
+            }
+            false
+        };
+        guest.state.exit = Some(real.key());
+        guest.save();
+        assert!(!answered(&guest, 3).await, "it isn't an exit yet");
+        real.state.offer_exit = true;
+        real.save();
+        guest.until("used the exit", |s| s.devices.iter().any(|d| d.exit && d.using_exit)).await;
+        let ok = answered(&guest, 20).await;
+        let rules = if cfg!(target_os = "macos") { "pfctl -a com.apple/riftdoor -s nat; pfctl -s all" } else { "iptables-save || nft list ruleset" };
+        assert!(ok, "nothing came back through the exit:\n{}", output(rules).await.1);
+        println!("ok: being an exit");
+        real.state.offer_exit = false;
+        real.save();
+        let nat = if cfg!(target_os = "macos") {
+            "pfctl -a com.apple/riftdoor -s nat 2>/dev/null | grep nat"
+        } else {
+            "iptables-save | grep 10.213 | grep MASQUERADE"
+        };
+        until(false, nat).await;
+        assert!(!answered(&guest, 3).await, "it is no exit any more");
     }
     stop.send(()).unwrap();
     running.await.unwrap();

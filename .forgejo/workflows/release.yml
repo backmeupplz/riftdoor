@@ -1,7 +1,8 @@
 # Pushing a tag that matches Cargo.toml (`git tag -s v0.1.0 -m v0.1.0 && git push origin v0.1.0`; only the owner can push
-# v* tags) builds the static binary for every platform and puts it on a release here, with SHA256SUMS. Then a maintainer
-# runs packaging/sign.sh, which adds SHA256SUMS.sig, by the release key whose public half is in docs/install. The private
-# half is never here: dependencies' code runs in this job, and any branch's workflow could ask for a secret.
+# v* tags) builds the static binary for every platform, and the .deb and .rpm, and puts them on a release here, with
+# SHA256SUMS. Then a maintainer runs packaging/sign.sh, which adds SHA256SUMS.sig, by the release key whose public half is
+# in docs/install, and packaging/publish.sh, which updates the package managers. Their keys are never here: dependencies'
+# code runs in this job, and any branch's workflow could ask for a secret.
 #
 # The tag reaches the GitHub mirror too, whose own workflow (.github/workflows/release.yml) waits for the signature and
 # copies these files to a GitHub release, where docs/install downloads them, and to the ghcr.io image. So GitHub holds no
@@ -27,20 +28,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # A second build would have other checksums than what has been signed and gone out already.
+      - name: Nothing to do if this tag's release is signed
+        if: github.event_name == 'push'
+        run: |
+          code=$(curl -sSL -o /dev/null -w '%{http_code}' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/SHA256SUMS.sig")
+          case $code in 200) echo RELEASED=1 >> "$GITHUB_ENV" ;; 404) ;; *) echo "HTTP $code"; exit 1 ;; esac
       - name: The tag matches Cargo.toml
         if: github.event_name == 'push'
         run: '[ "v$(sed -n "s/^version = \"\(.*\)\"$/\1/p" Cargo.toml | head -1)" = "$GITHUB_REF_NAME" ]'
       - name: Build
+        if: env.RELEASED != '1'
         run: packaging/build.sh dist $TARGETS
       - name: Release
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && env.RELEASED != '1'
         env:
           TOKEN: ${{ github.token }}
           API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}/releases
         run: |
-          api() { curl -fsS --retry 3 -H "Authorization: token $TOKEN" "$@"; }
+          api() { curl -fsS -H "Authorization: token $TOKEN" "$@"; }
           id=$(api "$API/tags/$GITHUB_REF_NAME" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])') ||
             id=$(api -H 'Content-Type: application/json' -d "{\"tag_name\":\"$GITHUB_REF_NAME\",\"name\":\"$GITHUB_REF_NAME\"}" "$API" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          # What a run that was cut short left: two files can have the same name here.
+          assets=$(api "$API/$id/assets")
+          case $assets in *'"SHA256SUMS.sig"'*) echo "it has been signed while this ran, so it stays as it is"; exit 1 ;; esac
+          for old in $(echo "$assets" | python3 -c 'import json,sys; [print(a["id"]) for a in json.load(sys.stdin)]'); do
+            api -X DELETE "$API/$id/assets/$old"
+          done
           # The sums last: packaging/sign.sh waits for them.
           for f in dist/riftdoor-* dist/SHA256SUMS; do
             api -o /dev/null -F "attachment=@$f" "$API/$id/assets?name=$(basename "$f")"

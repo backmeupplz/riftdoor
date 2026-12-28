@@ -1,0 +1,31 @@
+[Unit]
+Description=Riftdoor private network
+# Before the network, so that nothing gets out in the open first when an exit is chosen. Without the default dependencies, or
+# systemd would find a circle where cloud-init runs (it comes before those, and after the network), and leave out one of us.
+DefaultDependencies=no
+After=local-fs.target
+Conflicts=shutdown.target
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+
+[Service]
+ExecStartPre=-/usr/bin/riftdoor guard
+ExecStart=/usr/bin/riftdoor up
+Restart=always
+RestartSec=5
+# It may do what it has to as root, and nothing else.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=yes
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -17,17 +17,8 @@ jobs:
           persist-credentials: false
       - name: The signed release
         run: |
-          from="https://git.borodutch.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
           mkdir dist && cd dist
-          for i in $(seq 200); do curl -fsSL -o SHA256SUMS.sig "$from/SHA256SUMS.sig" && break; sleep 30; done
-          curl -fsSL -o SHA256SUMS "$from/SHA256SUMS"
-          echo "release@riftdoor.com $(sed -n "s/^key='\(.*\)'$/\1/p" ../docs/install)" > ../signers
-          ssh-keygen -Y verify -f ../signers -I release@riftdoor.com -n riftdoor-release -s SHA256SUMS.sig < SHA256SUMS
-          for f in $(cut -d' ' -f3 SHA256SUMS); do curl -fsSL -o "$f" "$from/$f"; done
-          sha256sum -c SHA256SUMS
-          # Signed, but for this tag? An older release's files are signed too.
-          tar -xzOf riftdoor-x86_64-unknown-linux-musl.tar.gz riftdoor > ../riftdoor && chmod +x ../riftdoor
-          [ "$(../riftdoor version)" = "riftdoor ${GITHUB_REF_NAME#v}" ]
+          ../packaging/signed.sh "https://git.borodutch.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" .
       - name: On GitHub
         env:
           GH_TOKEN: ${{ github.token }}

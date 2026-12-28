@@ -1,6 +1,7 @@
-# The packaged binary, the installer and the service on Windows, on a machine that may be thrown away. As an administrator:
+# The packaged binary, the installer, Scoop and the service on Windows, on a machine that may be thrown away. As an administrator:
 #
-#   tests/e2e.ps1 DIST     DIST has what packaging/build.sh makes, SHA256SUMS.sig, and key.pub, the key that made it.
+#   tests/e2e.ps1 DIST     DIST has what packaging/build.sh makes, SHA256SUMS.sig, key.pub, the key that made it, and
+#                          riftdoor.json, Scoop's manifest with this machine's address in it.
 #                          Port 8008 serves it and 8080 is Riftdoor's server.
 param([Parameter(Mandatory)] $dist)
 $ErrorActionPreference = 'Stop'
@@ -108,6 +109,24 @@ try {
   }
   rift logout
   check 'logout forgets the key' { -not (Test-Path "$dir\state.json") }
+
+  # Scoop's is in the user's folder, so the service has to run a copy.
+  Move-Item "$dir\riftdoor.exe" "$dir\riftdoor.old.exe" # the server still runs from it
+  curl.exe -fsSL --retry 5 -o "$tmp\scoop.ps1" https://get.scoop.sh
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$tmp\scoop.ps1" -RunAsAdmin
+  $scoop = "$env:USERPROFILE\scoop"
+  cmd /c "$scoop\shims\scoop.cmd" install "$dist\riftdoor.json"
+  $exe = "$scoop\apps\riftdoor\current\riftdoor.exe"
+  check 'Scoop installs it' { (& "$scoop\shims\riftdoor.exe" version) -match '^riftdoor \d' -and (Test-Path $exe) }
+  'correct-horse-battery' | & $exe login me@example.com --server http://127.0.0.1:8080 --name win
+  & $exe install
+  try_ 20 'and it runs in the background' { address }
+  check 'as a copy that only administrators can change' { (Get-Process -Id (service_pid)).Path -eq "$dir\riftdoor.exe" }
+  $was = service_pid
+  & $exe install
+  try_ 20 'after an update too' { (service_pid) -notin 0, $was -and (address) }
+  & $exe uninstall
+  check 'until it is uninstalled' { -not (Get-Service riftdoor -ErrorAction SilentlyContinue) }
   Write-Host 'all passed'
 } finally {
   $started | Stop-Process -Force -ErrorAction SilentlyContinue

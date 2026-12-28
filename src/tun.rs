@@ -396,7 +396,7 @@ fn quietly(commands: &[String]) {
 fn forwarding(on: bool, enabled: bool, bridged: bool, set: impl Fn(bool) -> Result<()>) -> Result<()> {
     let note = crate::state::dir().join("forwarding");
     if on && !enabled {
-        std::fs::write(&note, "")?;
+        crate::state::write(&crate::state::dir(), "forwarding", b"", 0o600)?;
         return set(true);
     }
     if !on && std::fs::remove_file(&note).is_ok() && !bridged {

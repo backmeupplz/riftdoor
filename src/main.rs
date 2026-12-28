@@ -360,17 +360,22 @@ fn program() -> Result<std::path::PathBuf> {
 /// Has the system run `riftdoor up`: systemd on Linux, launchd on a Mac.
 #[cfg(unix)]
 fn service(on: bool) -> Result<()> {
+    if std::env::current_exe()?.canonicalize()?.starts_with("/nix/store") {
+        return Err(
+            "Nix manages this copy. On NixOS, `services.riftdoor.enable = true` runs it; elsewhere, have your service manager run `riftdoor up`"
+                .into(),
+        );
+    }
     let exe = if on { program()? } else { Default::default() };
     let exe = exe.to_str().filter(|e| !e.contains(['"', '\\', '%', '$', '<', '&'])).ok_or("riftdoor is in a folder with an unusual name")?;
     let root = |e: std::io::Error| format!("{e} (run this with sudo)");
+    let remove = |path: &str| if Path::new(path).exists() { std::fs::remove_file(path).map_err(root) } else { Ok(()) };
+    let copy = state::dir().join("riftdoor").to_string_lossy().into_owned(); // `program` made it, if anything did
     if cfg!(target_os = "macos") {
         let path = "/Library/LaunchDaemons/com.riftdoor.plist";
-        let _ = std::process::Command::new("launchctl").args(["bootout", "system/com.riftdoor"]).stderr(std::process::Stdio::null()).status();
-        if !on {
-            return if Path::new(path).exists() { Ok(std::fs::remove_file(path).map_err(root)?) } else { Ok(()) };
-        }
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        if on {
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>Label</key><string>com.riftdoor</string>
@@ -379,39 +384,52 @@ fn service(on: bool) -> Result<()> {
 <key>StandardErrorPath</key><string>/var/log/riftdoor.log</string>
 </dict></plist>
 "#
-        );
-        std::fs::write(path, plist).map_err(root)?;
-        return command("launchctl", &["bootstrap", "system", path]);
+            );
+            std::fs::write(path, plist).map_err(root)?;
+        } else {
+            remove(path)?;
+        }
+        let launchctl = |what| {
+            let null = std::process::Stdio::null;
+            let asked = std::process::Command::new("launchctl").args([what, "system/com.riftdoor"]).stdout(null()).stderr(null()).status();
+            asked.is_ok_and(|s| s.success())
+        };
+        launchctl("bootout");
+        // That comes back before Riftdoor has stopped and put everything back, and nothing can take its place until then.
+        for _ in 0..100 {
+            if !launchctl("print") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        return if on { command("launchctl", &["bootstrap", "system", path]) } else { Ok(remove(&copy)?) };
     }
     if !Path::new("/run/systemd/system").exists() {
         return if on { Err("this machine has no systemd: have its service manager run `riftdoor up`".into()) } else { Ok(()) };
     }
     let path = "/etc/systemd/system/riftdoor.service";
+    let packaged = Path::new("/usr/lib/systemd/system/riftdoor.service").exists(); // from the .deb, .rpm or AUR package
     if !on {
-        if Path::new(path).exists() {
+        if packaged || Path::new(path).exists() {
             command("systemctl", &["disable", "--now", "riftdoor"])?;
-            std::fs::remove_file(path).map_err(root)?;
+            remove(path)?;
             command("systemctl", &["daemon-reload"])?;
         }
-        return Ok(());
+        return Ok(remove(&copy)?);
     }
-    // Before the network, so that nothing gets out in the open first when an exit is chosen. Without the default
-    // dependencies, or systemd would find a circle where cloud-init runs (it comes before those, and after the network), and
-    // leave out one of us. It may do what it has to as root, and nothing else.
-    let unit = format!(
-        "[Unit]\nDescription=Riftdoor private network\nDefaultDependencies=no\nAfter=local-fs.target\n\
-         Conflicts=shutdown.target\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\n\n\
-         [Service]\nExecStartPre=-\"{exe}\" guard\nExecStart=\"{exe}\" up\nRestart=always\nRestartSec=5\n\
-         CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW\nNoNewPrivileges=yes\nProtectSystem=yes\nProtectHome=read-only\nPrivateTmp=yes\n\
-         ProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n\
-         RestrictNamespaces=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\nRestrictSUIDSGID=yes\n\n\
-         [Install]\nWantedBy=multi-user.target\n"
-    );
-    std::fs::write(path, unit).map_err(root)?;
+    if packaged && exe == "/usr/bin/riftdoor" {
+        remove(path)?; // of a copy installed before the package
+    } else {
+        std::fs::write(path, UNIT.replace("/usr/bin/riftdoor", &format!("\"{exe}\""))).map_err(root)?;
+    }
     command("systemctl", &["daemon-reload"])?;
-    command("systemctl", &["enable", "riftdoor"])?;
+    command("systemctl", &["reenable", "riftdoor"])?;
     command("systemctl", &["restart", "riftdoor"])
 }
+
+/// The unit the packages bring, which runs /usr/bin/riftdoor.
+#[cfg(unix)]
+const UNIT: &str = include_str!("../packaging/riftdoor.service");
 
 async fn serve() -> Result<()> {
     let var = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());

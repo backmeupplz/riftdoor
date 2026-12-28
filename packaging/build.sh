@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds riftdoor for each TARGET on an x86-64 Linux machine and packs DIST/riftdoor-TARGET.tar.gz with SHA256SUMS. zig is
-# the C compiler and linker for all of them. rustup, zig and cargo-zigbuild are pinned by checksum here, Rust by RUST.
+# Builds riftdoor for each TARGET on an x86-64 Linux machine and packs DIST/riftdoor-TARGET.tar.gz, the .deb and .rpm of
+# the Linux ones (packages.sh), and SHA256SUMS. zig is the C compiler and linker for all of them. rustup, zig and
+# cargo-zigbuild are pinned by checksum here, Rust by RUST.
 #   RUST=1.100.1 packaging/build.sh dist x86_64-unknown-linux-musl aarch64-apple-darwin
 set -eu
 dist=$1; shift
@@ -26,5 +27,11 @@ for t in "$@"; do
   tar -czf "$dist/riftdoor-$t.tar.gz" -C "target/$t/release" $bin
   ls -l "target/$t/release/$bin"
 done
-(cd "$dist" && sha256sum riftdoor-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+"$(dirname "$0")/packages.sh" "$dist" "$@"
+(cd "$dist" && sha256sum riftdoor-* > SHA256SUMS && cat SHA256SUMS)
+# The packages hold what was built for Linux, and it runs.
+for d in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl armhf:armv7-unknown-linux-musleabihf; do
+  case " $* " in *" ${d#*:} "*) ;; *) continue ;; esac
+  dpkg-deb --fsys-tarfile "$dist"/riftdoor-*-"${d%%:*}.deb" | tar -xO ./usr/bin/riftdoor | cmp - "target/${d#*:}/release/riftdoor"
+done
 case " $* " in *" x86_64-unknown-linux-musl "*) target/x86_64-unknown-linux-musl/release/riftdoor version ;; esac

@@ -32,6 +32,8 @@ Your devices, and your password. The server, the networks in between and whoever
 
 **Inside the network**, a packet is accepted only from the address of the device that sent it, or from a public internet address if that device is the exit in use. Riftdoor forwards nothing unless the device offers an exit. The device's address can't be reached or used from any other network it is on (on Linux this needs iptables or nft). That is checked every five seconds too, and `riftdoor status` warns when it can't be set up. It doesn't cover what runs on the device itself: containers and virtual machines whose traffic it translates use its address, as its programs do.
 
+**Names on a phone** are answered inside the tunnel, at two addresses that no device takes (10.213.255.254 and .253) and that only the phone itself can ask. A question about a `.rift` name never leaves the phone, whether there is such a device or not. Android sends us every other question too. Those go unchanged to the resolvers the network gave the phone, or through the exit while one is in use. If that exit is away, they wait like all other traffic.
+
 **On the device**, only root can read the keys. The service runs with the two capabilities it needs on Linux, and from a file that only root can change. `status.json` is readable by every user of the machine: it has device names, their public keys, their addresses in the network and how much they send, but not where they are. On Windows, root is administrators and the system. The keys are files that these own and only these can open, in Program Files, where nobody else can write: in ProgramData any user could have made the folder first and kept a hand in it.
 
 ## What the server holds against its users
@@ -46,9 +48,16 @@ A copy of the database has email addresses, sealed records and network keys, and
 
 ## Releases
 
-CI builds a release and can't sign it. The key that the installer checks is only on a maintainer's side (`packaging/sign.sh`), and only the owner can push to `main` or push `v*` tags. The installer refuses to replace a version with an older one, but on a new machine it can't tell that a newer one exists.
+CI builds a release once, on git.borodutch.com, and can't sign it. The release key is only on a maintainer's side (`packaging/sign.sh`), this repository's CI has none for the package managers either (`packaging/publish.sh`), and only the owner can push to `main` or push `v*` tags. The signature is on the release's `SHA256SUMS`, and the key's public half is in the [install script](docs/install).
 
-**Names on a phone** are answered inside the tunnel, at two addresses that no device takes (10.213.255.254 and .253) and that only the phone itself can ask. A question about a `.rift` name never leaves the phone, whether there is such a device or not. Android sends us every other question too. Those go unchanged to the resolvers the network gave the phone, or through the exit while one is in use. If that exit is away, they wait like all other traffic.
+- **The install script** checks that signature, so changing the files on GitHub, where it downloads them, isn't enough to change what it installs. It refuses to replace a version with an older one, but on a new machine it can't tell that a newer one exists. GitHub builds the container image after the same check.
+- **Homebrew, Scoop and the AUR** have the signed checksums in the package itself, so with them you also trust those three package repositories.
+- **apt and dnf** check a different key, the package registry's on git.borodutch.com, which signs whatever is uploaded there.
+- **Nix** builds from the source you point it at.
+
+The release key isn't on git.borodutch.com, but whoever takes over that server can still change the apt and dnf packages, the Homebrew formula, the Scoop manifest, the container image, what CI builds for the next release, and the source that the website (install script included) and Nix get through GitHub's copy. Nix only takes a new one when you update the flake. The owner's other projects count too: the CI of some of them holds a token that can push to the owner's repositories and packages there, and the key to the AUR account that `riftdoor-bin` is in. So whoever takes over one of those can change all of this and the AUR package.
+
+What runs as root should be root's. The folder Homebrew or Scoop installs to belongs to a user, and any program of theirs could replace what's in it, so from there or anywhere like it `riftdoor install` gives the service a copy that only root can change.
 
 ## What the server sees
 

@@ -1,0 +1,29 @@
+# The .deb and .rpm (packaging/packages.sh runs this in a folder with these files and fills in the variables).
+name: riftdoor
+version: ${VERSION}
+arch: ${ARCH}
+platform: linux
+section: net
+priority: optional
+maintainer: Nikita Kolmogorov <support@borodutch.com>
+homepage: https://riftdoor.com
+license: MIT
+description: |-
+  Post-quantum private network for all your devices
+  Riftdoor joins your computers and servers into one private network, wherever
+  each of them is. This one program is both the device and the server.
+contents:
+  - { src: ./riftdoor, dst: /usr/bin/riftdoor, file_info: { mode: 0755 } }
+  - { src: ./riftdoor.service, dst: /usr/lib/systemd/system/riftdoor.service, file_info: { mode: 0644 } }
+  - { src: ./LICENSE, dst: /usr/share/doc/riftdoor/copyright, packager: deb, file_info: { mode: 0644 } }
+  - { src: ./LICENSE, dst: /usr/share/licenses/riftdoor/LICENSE, packager: rpm, file_info: { mode: 0644 } }
+scripts:
+  postinstall: ./postinstall.sh
+  preremove: ./preremove.sh
+overrides:
+  deb:
+    depends: [iproute2]
+    recommends: ["iptables | nftables"] # to be an exit
+  rpm:
+    depends: [iproute]
+    recommends: [nftables]
