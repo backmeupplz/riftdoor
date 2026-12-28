@@ -42,7 +42,9 @@ for f in "$tmp"/riftdoor-*.tar.gz; do
 done
 "$tools/aapt2" dump badging "$tmp/riftdoor-unsigned.apk" | grep -qF "versionName='${tag#v}'" || fail "riftdoor.apk isn't $tag"
 (umask 077 && printf %s "$ANDROID_KEYSTORE" | base64 -d > "$tmp/android.p12")
-"$tools/apksigner" sign --ks "$tmp/android.p12" --ks-pass env:ANDROID_PASSWORD --v4-signing-enabled false --out "$tmp/riftdoor.apk" "$tmp/riftdoor-unsigned.apk"
+# Nothing in the file moves but the signature, so that F-Droid can put it on its own build. Android 8 doesn't need v1's.
+"$tools/apksigner" sign --ks "$tmp/android.p12" --ks-pass env:ANDROID_PASSWORD --v1-signing-enabled false --v4-signing-enabled false \
+  --alignment-preserved true --out "$tmp/riftdoor.apk" "$tmp/riftdoor-unsigned.apk"
 "$tools/apksigner" verify --print-certs "$tmp/riftdoor.apk" | grep -q 'SHA-256 digest: 0793cd96079bf2b678f7c5e4da1ff142556c5bf49179c307ee7485a772efa38d$' ||
   fail "that isn't the key that installed apps know"
 jarsigner -keystore "$tmp/android.p12" -storepass:env ANDROID_PASSWORD -signedjar "$tmp/riftdoor.aab" "$tmp/riftdoor-unsigned.aab" riftdoor >/dev/null
