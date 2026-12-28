@@ -6,6 +6,7 @@ use riftdoor::proto::Msg;
 use riftdoor::state::{self, State};
 use riftdoor::{Result, crypto, node, server, tun};
 
+const SUDO: &str = if cfg!(windows) { "" } else { "sudo " };
 const HELP: &str = "\
 riftdoor: a private network for all your devices
 
@@ -36,11 +37,19 @@ Questions and feedback: support@borodutch.com
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if args == ["service"] {
+        if let Err(e) = riftdoor::windows::serve() {
+            eprintln!("riftdoor: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let many = args.first().is_some_and(|a| a == "serve");
     let mut rt = if many { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
     let rt = rt.enable_all().build().expect("the async runtime starts");
     if let Err(e) = rt.block_on(run(args)) {
-        let hint = if e.to_string() == account::NOT_RUNNING { ": sudo riftdoor install" } else { "" };
+        let hint = if e.to_string() == account::NOT_RUNNING { format!(": {SUDO}riftdoor install") } else { String::new() };
         eprintln!("riftdoor: {e}{hint}");
         std::process::exit(1);
     }
@@ -109,6 +118,7 @@ async fn run(mut args: Vec<String>) -> Result<()> {
             }
             Err(if why.is_empty() { "chosen, but Riftdoor isn't running: traffic goes out in the open until it is".into() } else { why.into() })
         }
+        ["offer-exit", "on"] if cfg!(windows) => Err("Riftdoor can't be an exit on Windows yet, but it can on Linux and on a Mac".into()),
         ["offer-exit", on @ ("on" | "off")] => change(&dir, |s| s.offer_exit = on == "on"),
         ["name", name] => change(&dir, |s| s.name = name.into()),
         ["remove", name] => {
@@ -197,8 +207,12 @@ async fn stopped() {
         let (mut term, mut int) = (signal(SignalKind::terminate()).expect("signals work"), signal(SignalKind::interrupt()).expect("signals work"));
         tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
     }
-    #[cfg(not(unix))]
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+        let (mut c, mut close, mut b) = (ctrl_c().expect("signals work"), ctrl_close().expect("signals work"), ctrl_break().expect("signals work"));
+        tokio::select! { _ = c.recv() => {}, _ = close.recv() => {}, _ = b.recv() => {} }
+    }
 }
 
 async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<String>, name: Option<String>) -> Result<()> {
@@ -216,7 +230,7 @@ async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<Stri
         }
         r => r?,
     };
-    println!("Signed in as \"{name}\" to network {}. Now run: sudo riftdoor install", node::fingerprint(&state::load(dir)?.network));
+    println!("Signed in as \"{name}\" to network {}. Now run: {SUDO}riftdoor install", node::fingerprint(&state::load(dir)?.network));
     if !new {
         println!("`riftdoor status` on your other devices must show the same network. If it doesn't, don't trust the server.");
     }
@@ -226,12 +240,15 @@ async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<Stri
     Ok(())
 }
 
+#[cfg(windows)]
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+#[cfg(unix)]
 fn hostname() -> String {
     let mut buf = [0u8; 256];
-    #[cfg(unix)]
-    unsafe {
-        libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1)
-    };
+    unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
     let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
     String::from_utf8_lossy(&buf[..end]).into()
 }
@@ -317,10 +334,14 @@ fn base32(b: &[u8]) -> String {
     bits.as_bytes().as_chunks().0.iter().map(digit).collect() // 20 bytes are exactly 32 digits
 }
 
+#[cfg(unix)]
 fn command(program: &str, args: &[&str]) -> Result<()> {
     let ok = std::process::Command::new(program).args(args).status().map_err(|e| format!("{program}: {e}"))?.success();
     if ok { Ok(()) } else { Err(format!("`{program} {}` failed", args.join(" ")).into()) }
 }
+
+#[cfg(windows)]
+use riftdoor::windows::service;
 
 /// The file the system will run as root: this one, or a copy if anyone but root could change it, as with Homebrew's.
 #[cfg(unix)]
@@ -336,12 +357,8 @@ fn program() -> Result<std::path::PathBuf> {
     Ok(dir.canonicalize()?.join("riftdoor"))
 }
 
-#[cfg(not(unix))]
-fn program() -> Result<std::path::PathBuf> {
-    Ok(std::env::current_exe()?.canonicalize()?)
-}
-
 /// Has the system run `riftdoor up`: systemd on Linux, launchd on a Mac.
+#[cfg(unix)]
 fn service(on: bool) -> Result<()> {
     let exe = if on { program()? } else { Default::default() };
     let exe = exe.to_str().filter(|e| !e.contains(['"', '\\', '%', '$', '<', '&'])).ok_or("riftdoor is in a folder with an unusual name")?;

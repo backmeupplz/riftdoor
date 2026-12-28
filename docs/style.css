@@ -22,6 +22,7 @@ h2 { font-size: clamp(25px, 2.7vw, 34px); line-height: 1.2; font-weight: 600; te
 .hero > div { min-width: 0 }
 .lead { font-size: 21px; margin: 26px 0 32px; max-width: 34em }
 .small { color: var(--dim); font-size: 16px; margin-top: 16px }
+.small + .command { margin-top: 10px }
 code { font: 400 .92em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace }
 p code, li p code { color: var(--sun) }
 .command { display: flex; border: 1px solid var(--line); border-radius: 8px; background: #0a1119; overflow: hidden }

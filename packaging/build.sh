@@ -19,9 +19,12 @@ tar -xJf "$tools/zigbuild.tar.xz" -C "$tools/cargo/bin" --strip-components 1 car
 mkdir -p "$dist"
 for t in "$@"; do
   # Stripped by the linker: stripping a Mac binary afterwards would break the signature Apple's chips insist on.
-  CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS="-C link-arg=-s" cargo zigbuild --locked --release --target "$t"
-  tar -czf "$dist/riftdoor-$t.tar.gz" -C "target/$t/release" riftdoor
-  ls -l "target/$t/release/riftdoor"
+  bin=riftdoor flags="-C link-arg=-s"
+  case $t in *-windows-*) bin=riftdoor.exe ;; esac
+  case $t in *-gnullvm) flags="$flags -C link-arg=-lunwind" ;; esac # zig's, which Rust expects its own linker to bring
+  CARGO_PROFILE_RELEASE_STRIP=none RUSTFLAGS="$flags" cargo zigbuild --locked --release --target "$t"
+  tar -czf "$dist/riftdoor-$t.tar.gz" -C "target/$t/release" $bin
+  ls -l "target/$t/release/$bin"
 done
 (cd "$dist" && sha256sum riftdoor-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
 case " $* " in *" x86_64-unknown-linux-musl "*) target/x86_64-unknown-linux-musl/release/riftdoor version ;; esac

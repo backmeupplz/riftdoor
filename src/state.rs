@@ -94,12 +94,16 @@ pub struct Device {
     pub received: u64,
 }
 
+/// How to run what changes the machine.
+pub const AS_ROOT: &str = if cfg!(windows) { "run this in a terminal opened as administrator" } else { "run this as root, with sudo" };
+
+/// On Windows it isn't in ProgramData, where any user could have made our folder before us and kept it.
 pub fn dir() -> PathBuf {
     if let Some(d) = std::env::var_os("RIFTDOOR_DIR") {
         return d.into();
     }
     if cfg!(windows) {
-        return PathBuf::from(std::env::var_os("ProgramData").unwrap_or("C:\\ProgramData".into())).join("riftdoor");
+        return PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or("C:\\Program Files".into())).join("Riftdoor");
     }
     if cfg!(target_os = "macos") { "/var/db/riftdoor".into() } else { "/var/lib/riftdoor".into() }
 }
@@ -108,7 +112,7 @@ pub fn load(dir: &Path) -> Result<State> {
     let path = dir.join("state.json");
     let text = std::fs::read(&path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "this device isn't signed in: run `riftdoor login` or `riftdoor signup`".to_string(),
-        std::io::ErrorKind::PermissionDenied => "run this as root (with sudo)".to_string(),
+        std::io::ErrorKind::PermissionDenied => AS_ROOT.to_string(),
         _ => format!("{}: {e}", path.display()),
     })?;
     let s: State = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -128,20 +132,21 @@ pub fn write(dir: &Path, name: &str, body: &[u8], mode: u32) -> Result<()> {
     let mut d = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut d, 0o755);
-    d.recursive(true).create(dir).map_err(|e| format!("{}: {e} (run this as root)", dir.display()))?;
+    d.recursive(true).create(dir).map_err(|e| format!("{}: {e} ({AS_ROOT})", dir.display()))?;
     let tmp = dir.join(format!(".{name}.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode);
-    #[cfg(not(unix))]
-    let _ = mode;
-    let mut f = o.open(&tmp).map_err(|e| format!("{}: {e} (run this as root)", tmp.display()))?;
+    let f = std::os::unix::fs::OpenOptionsExt::mode(&mut o, mode).open(&tmp);
+    #[cfg(windows)]
+    let f = if mode & 0o044 == 0 { crate::windows::create_private(&tmp) } else { o.open(&tmp) };
+    let mut f = f.map_err(|e| format!("{}: {e} ({AS_ROOT})", tmp.display()))?;
     f.write_all(body)?;
     if name != "status.json" {
         f.sync_all()?; // the status is soon old anyway, and written while a phone is in someone's pocket
     }
+    drop(f); // Windows won't rename a file that is open
     Ok(std::fs::rename(&tmp, dir.join(name))?)
 }
 

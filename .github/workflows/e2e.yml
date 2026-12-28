@@ -2,7 +2,7 @@
 name: End to end
 on:
   push:
-    paths: [src/**, tests/**, include/**, packaging/phone.sh, Cargo.*, .github/workflows/e2e.yml]
+    paths: [src/**, tests/**, include/**, wintun/**, packaging/build.sh, packaging/phone.sh, docs/install.ps1, Cargo.*, .github/workflows/e2e.yml]
 permissions:
   contents: read
 concurrency:
@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         # The Intel Mac also because GitHub often has no other free.
-        os: [ubuntu-24.04, macos-latest, macos-15-intel]
+        os: [ubuntu-24.04, macos-latest, macos-15-intel, windows-latest, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -44,6 +44,47 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: rustup update stable --no-self-update && cargo test --locked --test network --no-run
+      - run: rustup update stable --no-self-update
+      - run: cargo test --locked --test network --no-run
       - name: The real interface, names, routes and exit, as root
-        run: sudo -E env "PATH=$PATH" cargo test --locked --test network -- --ignored --nocapture
+        run: ${{ runner.os != 'Windows' && 'sudo -E env "PATH=$PATH"' || '' }} cargo test --locked --test network -- --ignored --nocapture
+      - name: Clippy and the other tests, which Forgejo's runners do for the rest
+        if: runner.os == 'Windows'
+        run: |
+          rustup component add clippy && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+  # What a release has for Windows, signed with a key made for the occasion.
+  windows-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          RUST=$(sed -n 's/^  RUST: //p' .forgejo/workflows/release.yml) packaging/build.sh dist x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm
+          ssh-keygen -q -t ed25519 -N '' -f key && mv key.pub dist/
+          ssh-keygen -Y sign -q -f key -n riftdoor-release dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: dist
+          retention-days: 1
+  windows:
+    needs: windows-build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: dist
+      - name: The installer, the service and its files, in Windows' own PowerShell
+        shell: powershell
+        run: tests/e2e.ps1 (Resolve-Path dist)

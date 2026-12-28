@@ -8,6 +8,14 @@ sudo riftdoor signup      # on the first device; `sudo riftdoor login` on the ot
 sudo riftdoor install     # run in the background, now and at every start
 ```
 
+On Windows, in a terminal opened as administrator, and with no `sudo`:
+
+```powershell
+irm https://riftdoor.com/install.ps1 | iex
+```
+
+Before you delete it there, run `riftdoor uninstall`. Otherwise a chosen exit keeps holding traffic back, even after a restart. Windows' own firewall still decides what your other devices reach on this one, so a program there, or even a ping, may need a rule in it.
+
 Every device then reaches the others at `<name>.rift`:
 
 ```sh
@@ -28,8 +36,8 @@ ssh me@nas.rift
 |---|---|
 | Linux (x86-64, ARM64, ARMv7) | Works, and every push tests it end to end: two NATs, the relay, an exit, and leaks |
 | macOS (Apple silicon, Intel) | Command line only. Every push tests the interface, names and an exit; being an exit for others is untested |
+| Windows 10 and 11 (x86-64, ARM64) | Command line only. Every push tests the installer, the service, names and using an exit without leaks, on Windows 11 (ARM64) and Windows Server (x86-64). It can't be an exit for others yet, and WSL 2 and other virtual machines on it can [get around the exit](DESIGN.md#known-limits) |
 | Android, iPhone and iPad | No apps yet. The library for them is there ([include/riftdoor.h](include/riftdoor.h)). Every push tests it on computers, builds it for Android and checks that it compiles for iOS |
-| Windows | Not yet |
 
 It also has no access rules between your devices, no subnet routing, no HTTPS certificates for names, and no IPv6 inside the network. Nobody outside the project has audited it.
 
@@ -54,6 +62,6 @@ The first account to sign up is the only one there will ever be, unless you chan
 
 ## Work on it
 
-`cargo test` runs a real server and real devices in one process, without root. `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs. `packaging/phone.sh` builds the library for phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
+`cargo test` runs a real server and real devices in one process, without root (as an administrator on Windows). `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs, and `tests/e2e.ps1` installs what `packaging/build.sh` made on a Windows machine. `packaging/phone.sh` builds the library for phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
 
 Questions and feedback: support@borodutch.com. The license is MIT.

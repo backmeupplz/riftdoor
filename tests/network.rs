@@ -1,21 +1,29 @@
-//! A real server and real devices in one process. Their network interfaces are socket pairs, so no test needs root;
+//! A real server and real devices in one process. Their network interfaces are socket pairs, so no test needs root
+//! (only on Windows, where the state files are an administrator's);
 //! tests/e2e.sh covers the interface, NAT and exits in containers.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    ffi::{CStr, c_char, c_int, c_void},
+    net::SocketAddrV4,
+    os::fd::IntoRawFd,
+    sync::Mutex,
+};
 
 use riftdoor::crypto::{self, PasswordKeys};
 use riftdoor::link::connect;
 use riftdoor::proto::{self, Code, Frame, Msg, Record};
 use riftdoor::state::{self, State, Status};
-use riftdoor::{dns, node, phone, server, tun::Tun};
+#[cfg(unix)]
+use riftdoor::{dns, phone};
+use riftdoor::{node, server, tun::Tun};
+#[cfg(unix)]
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::UnixDatagram;
+use tokio::net::UdpSocket;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -66,10 +74,19 @@ impl Drop for Net {
     }
 }
 
+/// An interface: our end and Riftdoor's.
+fn pair() -> [std::net::UdpSocket; 2] {
+    let [ours, theirs] = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    ours.connect(theirs.local_addr().unwrap()).unwrap();
+    theirs.connect(ours.local_addr().unwrap()).unwrap();
+    ours.set_nonblocking(true).unwrap();
+    [ours, theirs]
+}
+
 struct Device {
     dir: PathBuf,
     state: State,
-    nic: Option<UnixDatagram>,
+    nic: Option<UdpSocket>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -79,10 +96,16 @@ impl Device {
     }
 
     fn start(&mut self) {
-        let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
-        self.nic = Some(UnixDatagram::from_std(ours).unwrap());
-        let (dir, tun) = (self.dir.clone(), Tun::from_fd(OwnedFd::from(theirs), None).unwrap());
+        let [ours, theirs] = pair();
+        self.nic = Some(UdpSocket::from_std(ours).unwrap());
+        #[cfg(unix)]
+        let tun = Tun::from_fd(theirs.into(), None).unwrap();
+        #[cfg(windows)]
+        let tun = {
+            theirs.set_nonblocking(true).unwrap();
+            Tun::from_socket(UdpSocket::from_std(theirs).unwrap())
+        };
+        let dir = self.dir.clone();
         self.task = Some(tokio::spawn(async move {
             let _ = node::run(dir, tun, std::future::pending()).await;
         }));
@@ -356,6 +379,7 @@ async fn accounts() {
 }
 
 /// A phone's app: what it would do in Swift or Kotlin, through the same C functions.
+#[cfg(unix)]
 struct App {
     dir: std::ffi::CString,
     running: *mut phone::Phone,
@@ -363,32 +387,36 @@ struct App {
 }
 
 /// What Riftdoor asked of the phone's system.
+#[cfg(unix)]
 #[derive(Default)]
 struct Seen {
     settings: Vec<Value>,
-    nic: Option<std::os::unix::net::UnixDatagram>,
+    nic: Option<std::net::UdpSocket>,
     stopped: Option<String>,
     refuse: bool,
 }
 
+#[cfg(unix)]
 unsafe fn seen<'a>(context: *mut c_void, text: *const c_char) -> (std::sync::MutexGuard<'a, Seen>, String) {
     unsafe { ((*context.cast::<Mutex<Seen>>()).lock().unwrap(), CStr::from_ptr(text).to_str().unwrap().into()) }
 }
 
+#[cfg(unix)]
 extern "C" fn configure(context: *mut c_void, settings: *const c_char) -> c_int {
     let (mut s, settings) = unsafe { seen(context, settings) };
-    let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
-    ours.set_nonblocking(true).unwrap();
+    let [ours, theirs] = pair();
     s.settings.push(serde_json::from_str(&settings).unwrap());
     s.nic = Some(ours);
     if s.refuse { -1 } else { theirs.into_raw_fd() }
 }
 
+#[cfg(unix)]
 extern "C" fn stopped(context: *mut c_void, why: *const c_char) {
     let (mut s, why) = unsafe { seen(context, why) };
     s.stopped = Some(why);
 }
 
+#[cfg(unix)]
 impl App {
     fn new(dir: &std::path::Path) -> App {
         let dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
@@ -417,10 +445,10 @@ impl App {
     }
 
     /// The system's settings once they have been set `n` times, and its end of the tunnel.
-    async fn configured(&self, n: usize) -> (Value, UnixDatagram) {
+    async fn configured(&self, n: usize) -> (Value, UdpSocket) {
         self.until(|s| {
             assert!(s.settings.len() <= n, "set up once too often: {:?}", s.settings);
-            (s.settings.len() == n).then(|| (s.settings[n - 1].clone(), UnixDatagram::from_std(s.nic.take().unwrap()).unwrap()))
+            (s.settings.len() == n).then(|| (s.settings[n - 1].clone(), UdpSocket::from_std(s.nic.take().unwrap()).unwrap()))
         })
         .await
     }
@@ -436,6 +464,7 @@ impl App {
     }
 }
 
+#[cfg(unix)]
 impl Drop for App {
     fn drop(&mut self) {
         self.stop();
@@ -443,11 +472,13 @@ impl Drop for App {
 }
 
 /// A DNS question for an address (1 for IPv4, 28 for IPv6).
+#[cfg(unix)]
 fn question(name: &str, kind: u8) -> Vec<u8> {
     let labels = name.split('.').flat_map(|l| [&[l.len() as u8], l.as_bytes()].concat());
     [7, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0].into_iter().chain(labels).chain([0, 0, kind, 0, 1]).collect()
 }
 
+#[cfg(unix)]
 impl Device {
     /// Asks as a phone's system would, and gives the answer's code and last four bytes.
     async fn look_up(&self, name: &str, kind: u8) -> (u8, Ipv4Addr) {
@@ -466,6 +497,7 @@ impl Device {
 }
 
 /// Answers every question with one address.
+#[cfg(unix)]
 async fn resolver(ip: Ipv4Addr) -> SocketAddr {
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let at = udp.local_addr().unwrap();
@@ -478,6 +510,7 @@ async fn resolver(ip: Ipv4Addr) -> SocketAddr {
     at
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_phone() {
     let net = Net::start(false).await;
@@ -594,7 +627,7 @@ async fn a_phone() {
 }
 
 /// Answers every ping, whatever address it was for.
-async fn answer_pings(nic: UnixDatagram) {
+async fn answer_pings(nic: UdpSocket) {
     let mut p = [0; 2048];
     while let Ok(n) = nic.recv(&mut p).await {
         if n < 28 || p[9] != 1 || p[20] != 8 {
@@ -612,21 +645,82 @@ async fn answer_pings(nic: UnixDatagram) {
     }
 }
 
-async fn output(command: &'static str) -> (bool, String) {
-    let out = tokio::task::spawn_blocking(move || std::process::Command::new("sh").args(["-c", command]).output().unwrap()).await.unwrap();
+async fn output(command: &str) -> (bool, String) {
+    let (shell, flag) = if cfg!(windows) { ("cmd", "/C") } else { ("sh", "-c") };
+    let mut c = std::process::Command::new(shell);
+    c.args([flag, command]);
+    let out = tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap();
     (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into())
 }
 
-async fn works(command: &'static str) {
+/// Waits until a command succeeds, or until it fails.
+async fn until(ok: bool, command: &str) {
     let mut last = String::new();
     for _ in 0..20 {
         match output(command).await {
-            (true, _) => return println!("ok: {command}"),
-            (false, out) => last = out,
+            (done, _) if done == ok => return println!("ok: {}{command}", if ok { "" } else { "not " }),
+            (_, out) => last = out,
         }
         sleep(Duration::from_millis(500)).await;
     }
-    panic!("never worked: {command}\n{last}\n{}", output("ifconfig || ip addr; netstat -rn").await.1);
+    let machine = output(if cfg!(windows) {
+        "ipconfig /all & route print"
+    } else {
+        "ifconfig || ip addr; netstat -rn; ip rule; cat ${TMPDIR:-/tmp}/riftdoor-test-*/*/status.json"
+    })
+    .await
+    .1;
+    panic!("never {}: {command}\n{last}\n{machine}", if ok { "worked" } else { "stopped working" });
+}
+
+fn ping(to: &str) -> String {
+    // Windows' ping counts "unreachable" as an answer.
+    match std::env::consts::OS {
+        "windows" => format!("ping -n 1 -w 2000 {to} | findstr TTL="),
+        "macos" => format!("ping -c1 -t2 {to}"),
+        _ => format!("ping -c1 -W2 {to}"),
+    }
+}
+
+/// Whether other programs can send around the tunnel from the real interface's own address: to the internet by TCP, by UDP
+/// and by IPv6; to the local network, whose resolver mustn't be asked; and to an address of ours that it claims to have.
+#[cfg(windows)]
+async fn ways_out() -> String {
+    let script = r#"
+        $route = Get-NetRoute 0.0.0.0/0 | sort { $_.RouteMetric + $_.InterfaceMetric } | select -First 1
+        $lan = (Get-NetIPAddress -InterfaceIndex $route.ifIndex -AddressFamily IPv4 | select -First 1).IPAddress
+        function from($ip) { New-Object Net.IPEndPoint ([Net.IPAddress]$ip), 0 }
+        function tcp($from, $to, $port) {
+            $s = New-Object Net.Sockets.TcpClient (from $from)
+            try { [void]$s.ConnectAsync([Net.IPAddress]$to, $port).Wait(2000); 'open' } catch {
+                # Forbidden, rather than no answer.
+                if ($_.Exception.GetBaseException().ErrorCode -eq 10013) { 'closed' } else { 'open' }
+            }
+        }
+        function time($to) { # asks a time server, which has to answer
+            $s = New-Object Net.Sockets.UdpClient (from $lan)
+            $s.Client.ReceiveTimeout = 1000
+            for ($i = 0; $i -lt 4; $i++) {
+                try { [void]$s.Send([byte[]](,0x1b + ,0 * 47), 48, $to, 123); [void]$s.Receive([ref](from 0.0.0.0)); return 'open' } catch {}
+            }
+            'closed'
+        }
+        (tcp $lan 1.1.1.1 443), (time 162.159.200.1), (tcp 2001:db8::2 2606:4700::1111 443), (tcp $lan $route.NextHop 53), (tcp $lan $route.NextHop 54), (tcp $lan 10.213.0.1 80) -join ' '
+    "#;
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-Command", script]);
+    let out = tokio::task::spawn_blocking(move || c.output().unwrap()).await.unwrap();
+    println!("{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().into()
+}
+
+/// Or a test that fails would leave the machine without internet, as it should be with an exit chosen.
+struct LetOut;
+
+impl Drop for LetOut {
+    fn drop(&mut self) {
+        let _ = riftdoor::tun::leave_exit();
+    }
 }
 
 /// This machine's own interface, routes, names and DNS, with a peer that answers for the whole internet. Needs root, and
@@ -634,6 +728,27 @@ async fn works(command: &'static str) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs root and changes routes"]
 async fn the_real_interface() {
+    // How each system looks up its resolvers and names, and gets a route to 1.1.1.1 of its own, as a hostile network hands out.
+    let [dns, names, around, back] = match std::env::consts::OS {
+        "macos" => [
+            "scutil --dns | grep 9.9.9.9",
+            "grep rift /etc/hosts",
+            "route -n add -host 1.1.1.1 $(route -n get default | awk '/gateway/ {print $2}')",
+            "route -n delete -host 1.1.1.1",
+        ],
+        "windows" => [
+            "netsh interface ipv4 show dnsservers | findstr 9.9.9.9",
+            "findstr rift C:\\Windows\\System32\\drivers\\etc\\hosts",
+            "powershell -NoProfile -Command route add 1.1.1.1 (Get-NetRoute 0.0.0.0/0)[0].NextHop",
+            "route delete 1.1.1.1",
+        ],
+        _ => [
+            "(resolvectl dns; cat /etc/resolv.conf) 2>/dev/null | grep 9.9.9.9",
+            "grep rift /etc/hosts",
+            "ip route add 1.1.1.1 $(ip route show default | head -1 | cut -d' ' -f2-5)",
+            "ip route del 1.1.1.1",
+        ],
+    };
     let net = Net::start(false).await;
     let network = crypto::random::<32>();
     let mut peer = net.device("peer", net.say(signup(crypto::seal(&keys().wrap, b"network", &network))).await, &network);
@@ -641,6 +756,15 @@ async fn the_real_interface() {
     peer.save();
     peer.until("was up", |s| s.ip.is_some()).await;
     tokio::spawn(answer_pings(peer.nic.take().unwrap()));
+    #[cfg(windows)]
+    {
+        // Somewhere for IPv6 to leak to, which CI machines don't have.
+        let on_lan = "$i = (Get-NetRoute 0.0.0.0/0)[0].ifIndex; netsh interface ipv6 add address $i 2001:db8::2/64 store=active; \
+            netsh interface ipv6 add route ::/0 $i 2001:db8::1 store=active";
+        println!("{}", output(&format!("powershell -NoProfile -Command {on_lan}")).await.1);
+        sleep(Duration::from_secs(4)).await; // until nobody else turned out to have the address
+        assert_eq!(ways_out().await, "open open open open open open");
+    }
 
     let Msg::Session { token, id, .. } = net.say(login(&keys().auth, None)).await else { panic!() };
     let state = node::new_state(net.url.clone(), EMAIL.into(), id, token, network.into(), "real".into());
@@ -648,58 +772,95 @@ async fn the_real_interface() {
     real.save();
     // As if the server had once been there, too.
     state::remember(&real.dir, &state::Memory { servers: vec!["1.0.0.1:443".parse().unwrap()], ..Default::default() }).unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let (dir, tun) = (real.dir.clone(), Tun::create().unwrap());
-    let running = tokio::spawn(async move { node::run(dir, tun, async { drop(stopped.await) }).await.unwrap() });
-    works("ping -c1 peer.rift").await;
-    works("curl -sko /dev/null -m5 https://1.1.1.1").await;
+    let start = |real: &Device| {
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let (dir, tun) = (real.dir.clone(), Tun::create().unwrap());
+        (stop, tokio::spawn(async move { node::run(dir, tun, async { drop(stopped.await) }).await.unwrap() }))
+    };
+    let _let_out = LetOut;
+    let (stop, running) = start(&real);
+    // The peer answers nothing but pings, so whatever `open` reaches, it reached in the open. 203.0.113.0/24 is for
+    // documentation: nothing on the internet answers there, so only the exit can.
+    let open = &format!("curl -sko {} -m5 https://1.1.1.1", if cfg!(windows) { "NUL" } else { "/dev/null" });
+    let internet = &ping("203.0.113.9");
+    until(true, &ping("peer.rift")).await;
+    until(true, open).await;
+    until(false, internet).await;
+    until(false, dns).await;
 
-    // 203.0.113.0/24 is for documentation: nothing on the internet answers there, so only the exit can.
-    assert!(!output("ping -c1 -t2 203.0.113.9").await.0);
     real.state.exit = Some(peer.key());
     real.save();
-    works("ping -c1 203.0.113.9").await;
-    works(if cfg!(target_os = "macos") { "scutil --dns | grep 9.9.9.9" } else { "(resolvectl dns; cat /etc/resolv.conf) | grep 9.9.9.9" }).await;
+    until(true, internet).await;
+    until(true, dns).await;
+    #[cfg(windows)]
+    assert_eq!(ways_out().await, "closed closed closed closed open closed");
     sleep(Duration::from_secs(8)).await; // the server's connection has been made anew by now
-    works("ping -c1 203.0.113.9").await;
-    // The peer answers nothing but pings, so whatever this reaches, it reached in the open: by a narrower route, as a
-    // hostile network hands out, or after Riftdoor is gone.
-    let around = if cfg!(target_os = "macos") {
-        "route -n add -host 1.1.1.1 $(route -n get default | awk '/gateway/ {print $2}')"
-    } else {
-        "ip route add 1.1.1.1 $(ip route show default | head -1 | cut -d' ' -f2-5)"
-    };
-    works(around).await;
-    if cfg!(target_os = "macos") {
-        works("curl -sko /dev/null -m5 --interface $(route -n get default | awk '/interface/ {print $2}') https://1.0.0.1").await;
-        works("! sudo -u nobody curl -sko /dev/null -m5 --interface $(route -n get default | awk '/interface/ {print $2}') https://1.0.0.1").await;
+    until(true, internet).await;
+    // Our own sockets go around it, whichever kind they are: a real resolver answers them.
+    for to in ["9.9.9.9:53", "[::ffff:9.9.9.9]:53"] {
+        let to: SocketAddr = to.parse().unwrap();
+        let s = socket2::Socket::new(socket2::Domain::for_address(to), socket2::Type::DGRAM, None).unwrap();
+        s.set_only_v6(false).ok();
+        riftdoor::tun::bypass(&(&s).into(), to.is_ipv6());
+        if cfg!(target_os = "macos") {
+            s.connect(&to.into()).unwrap(); // there is a way, but the firewall only lets Riftdoor's own port take it
+            continue;
+        }
+        s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+        let answered = (0..5).any(|_| {
+            s.send_to(query, &to.into()).unwrap();
+            s.recv(&mut [std::mem::MaybeUninit::uninit(); 512]).is_ok()
+        });
+        assert!(answered, "nothing came back from {to}");
     }
-    let open = "curl -sko /dev/null -m5 https://1.1.1.1";
+
+    until(true, around).await;
+    if cfg!(target_os = "macos") {
+        until(true, "curl -sko /dev/null -m5 --interface $(route -n get default | awk '/interface/ {print $2}') https://1.0.0.1").await;
+        until(false, "sudo -u nobody curl -sko /dev/null -m5 --interface $(route -n get default | awk '/interface/ {print $2}') https://1.0.0.1")
+            .await;
+    }
     assert!(!output(open).await.0, "a narrower route led around the exit");
+    until(true, back).await;
+    peer.crash().await;
+    until(false, internet).await;
+    real.until("saw the exit leave", |s| s.exit_problem.contains("away")).await;
+    assert!(!output(open).await.0, "traffic went out in the open when the exit died");
+    until(true, around).await;
     stop.send(()).unwrap();
     running.await.unwrap();
     assert!(!output(open).await.0, "traffic went out in the open when Riftdoor stopped");
+    #[cfg(windows)]
+    assert_eq!(ways_out().await, "closed closed closed closed open closed");
     riftdoor::tun::leave_exit().unwrap();
-    works(open).await;
-    works(if cfg!(target_os = "macos") { "route -n delete -host 1.1.1.1" } else { "ip route del 1.1.1.1" }).await;
-    works(open).await;
+    until(true, open).await;
+    until(true, back).await;
+    until(true, open).await;
+    #[cfg(windows)]
+    assert_eq!(ways_out().await, "open open open open open open");
 
+    peer.start();
+    tokio::spawn(answer_pings(peer.nic.take().unwrap()));
     real.state.exit = None;
     real.save();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let (dir, tun) = (real.dir.clone(), Tun::create().unwrap());
-    let running = tokio::spawn(async move { node::run(dir, tun, async { drop(stopped.await) }).await.unwrap() });
-    works("ping -c1 peer.rift").await;
-    works("! ping -c1 -t2 203.0.113.9").await;
-    works(open).await;
+    let (stop, running) = start(&real);
+    until(true, &ping("peer.rift")).await;
+    until(false, internet).await;
+    until(true, open).await;
+    #[cfg(windows)]
+    assert_eq!(ways_out().await, "open open open open open closed");
     // What keeps other networks from our addresses comes back too, with no exit in use.
-    let mac = cfg!(target_os = "macos");
-    works(if mac { "pfctl -a com.apple/riftdoor -F all" } else { "iptables -F INPUT" }).await;
-    works(if mac { "pfctl -a com.apple/riftdoor -s rules | grep 10.213" } else { "iptables -S INPUT | grep 10.213" }).await;
+    #[cfg(unix)]
+    {
+        let mac = cfg!(target_os = "macos");
+        until(true, if mac { "pfctl -a com.apple/riftdoor -F all" } else { "iptables -F INPUT" }).await;
+        until(true, if mac { "pfctl -a com.apple/riftdoor -s rules | grep 10.213" } else { "iptables -S INPUT | grep 10.213" }).await;
+    }
     stop.send(()).unwrap();
     running.await.unwrap();
-    works("! grep rift /etc/hosts").await;
-    works("! (scutil --dns; cat /etc/resolv.conf) 2>/dev/null | grep 9.9.9.9").await;
+    until(false, names).await;
+    until(false, dns).await;
 }
 
 // ---- A dishonest server ----

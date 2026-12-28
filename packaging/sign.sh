@@ -22,7 +22,7 @@ for f in $(cut -d' ' -f3 "$tmp/SHA256SUMS"); do curl -fsSL --retry 3 -o "$tmp/$f
 (cd "$tmp" && if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi) || fail "the files don't match SHA256SUMS"
 # Each archive holds the version it says it does. The ones for other machines are searched for it.
 for f in "$tmp"/riftdoor-*.tar.gz; do
-  tar -xzOf "$f" riftdoor | LC_ALL=C grep -qaF "${tag#v}" || fail "$(basename "$f") isn't $tag"
+  tar -xzOf "$f" | LC_ALL=C grep -qaF "${tag#v}" || fail "$(basename "$f") isn't $tag"
 done
 (umask 077 && printf %s "$RELEASE_SIGNING_KEY" | base64 -d > "$tmp/key")
 ssh-keygen -Y sign -q -f "$tmp/key" -n riftdoor-release "$tmp/SHA256SUMS"

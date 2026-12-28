@@ -44,7 +44,9 @@
     <h1>A door that opens into your own network, from anywhere</h1>
     <p class="lead">Riftdoor joins your computers and servers into one private network, however far apart they are. It's a single 4&nbsp;MB program, everything it sends is encrypted against quantum computers too, and it's free for up to 1,000 devices.</p>
     <div class="command"><code id="install">curl -fsSL https://riftdoor.com/install | sh</code><button type="button" data-copy="install">Copy</button></div>
-    <p class="small">It runs on Linux and on Macs from the command line today. Apps for iPhone, iPad and Android are being built on the same core, and Windows is next.</p>
+    <p class="small">That's for Linux and Macs. On Windows, in a terminal opened as administrator:</p>
+    <div class="command"><code id="install-windows">irm https://riftdoor.com/install.ps1 | iex</code><button type="button" data-copy="install-windows">Copy</button></div>
+    <p class="small">Riftdoor works from the command line today. Apps for iPhone, iPad and Android are being built on the same core.</p>
   </div>
   <button type="button" id="door" aria-pressed="true" aria-label="A door in space. Press to close or open it.">
     <svg viewBox="0 0 440 560" aria-hidden="true">
@@ -79,7 +81,7 @@
 <section class="steps">
   <h2>Three commands join a device to your network</h2>
   <ol>
-    <li><code>sudo riftdoor signup</code><p>Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>.</p></li>
+    <li><code>sudo riftdoor signup</code><p>Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>, and Windows needs no <code>sudo</code>.</p></li>
     <li><code>sudo riftdoor install</code><p>Riftdoor now runs in the background, and starts with the machine.</p></li>
     <li><code>ssh me@nas.rift</code><p>Every device answers at its own name, as if it stood next to you.</p></li>
   </ol>
@@ -113,7 +115,7 @@
 
 <section class="honest">
   <h2>What it doesn't do yet</h2>
-  <p>Riftdoor is new. It has no apps for Windows or phones yet, no rules about which of your devices may reach which, no subnet routing, and no IPv6 inside the network. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
+  <p>Riftdoor is new. It has no apps for phones yet, a Windows computer can use an exit but not be one, and there are no rules about which of your devices may reach which, no subnet routing and no IPv6 inside the network. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
 </section>
 
 <section id="privacy">

@@ -100,7 +100,6 @@ struct Out {
 struct Node {
     dir: PathBuf,
     state: State,
-    changed: Option<SystemTime>,
     tun: Tun,
     out: Out,
     key: StaticSecret,
@@ -173,7 +172,7 @@ pub async fn run(dir: PathBuf, tun: Tun, stop: impl Future<Output = ()>) -> Resu
 
 /// `run`, with a system that says what happens instead of having to be asked.
 pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver<News>, stop: impl Future<Output = ()>) -> Result<()> {
-    let (changed, state, memory) = (modified(&dir), state::load(&dir)?, state::memory(&dir)); // in this order, so a change in between is seen later
+    let (state, memory) = (state::load(&dir)?, state::memory(&dir));
     let (link, frames) = mpsc::channel(1024);
     let (events_in, mut events) = mpsc::channel(1024);
     let (checked, checks) = mpsc::channel(1);
@@ -182,7 +181,6 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
     let network: Key = state.network[..].try_into()?;
     let key = StaticSecret::from(<Key>::try_from(&state.key[..])?);
     let mut node = Node {
-        changed,
         dir,
         tun,
         out: Out { udp, v6, link },
@@ -282,10 +280,6 @@ pub async fn run_phone(dir: PathBuf, tun: Tun, mut news: mpsc::UnboundedReceiver
         eprintln!("internet traffic stays blocked, because an exit is chosen: `riftdoor exit off` lets it out in the open");
     }
     result
-}
-
-fn modified(dir: &std::path::Path) -> Option<SystemTime> {
-    std::fs::metadata(dir.join("state.json")).and_then(|m| m.modified()).ok()
 }
 
 /// One socket for both IP versions, or IPv4 alone where there's no IPv6.
@@ -1087,29 +1081,26 @@ impl Node {
 
     /// Picks up what a command changed.
     fn reload(&mut self) {
-        let changed = modified(&self.dir);
-        if changed != self.changed {
-            self.changed = changed;
-            match state::load(&self.dir) {
-                Ok(new) if new.id == self.state.id => {
-                    let told = (&new.name, new.offer_exit) != (&self.state.name, self.state.offer_exit);
-                    self.state = new;
-                    if told && self.connected {
-                        self.put();
-                    }
-                    self.dirty = true;
+        match state::load(&self.dir) {
+            Ok(new) if new == self.state => {}
+            Ok(new) if new.id == self.state.id => {
+                let told = (&new.name, new.offer_exit) != (&self.state.name, self.state.offer_exit);
+                self.state = new;
+                if told && self.connected {
+                    self.put();
                 }
-                // Another login, or a logout: what was chosen before goes with it. The service manager restarts us.
-                Ok(new) => {
-                    self.state.exit = new.exit;
-                    self.end = Some("this device signed in again, so starting over".into());
-                }
-                Err(_) if changed.is_none() => {
-                    self.state.exit = None;
-                    self.end = Some("this device signed out".into());
-                }
-                Err(e) => self.note = e.to_string(),
+                self.dirty = true;
             }
+            // Another login, or a logout: what was chosen before goes with it. The service manager restarts us.
+            Ok(new) => {
+                self.state.exit = new.exit;
+                self.end = Some("this device signed in again, so starting over".into());
+            }
+            Err(_) if matches!(self.dir.join("state.json").try_exists(), Ok(false)) => {
+                self.state.exit = None;
+                self.end = Some("this device signed out".into());
+            }
+            Err(_) => {} // on Windows someone else may have it open; damaged, the last one stands
         }
     }
 
@@ -1215,10 +1206,10 @@ impl Node {
         };
         if status != self.last_status {
             let body = serde_json::to_vec(&status).expect("a status serializes");
-            if let Err(e) = state::write(&self.dir, "status.json", &body, 0o644) {
-                eprintln!("{e}");
+            match state::write(&self.dir, "status.json", &body, 0o644) {
+                Ok(()) => self.last_status = status,
+                Err(e) => eprintln!("{e}"), // on Windows, someone may be reading it right now
             }
-            self.last_status = status;
         }
     }
 }

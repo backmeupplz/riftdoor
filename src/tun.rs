@@ -5,15 +5,21 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 use serde::Serialize;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 
 use crate::Result;
+#[cfg(windows)]
+use crate::windows as sys;
 
 /// Everyone's devices live in 10.213.0.0/16. Not 100.64.0.0/10, so Riftdoor and Tailscale can run side by side.
+#[cfg(unix)]
 const NET: &str = "10.213.0.0/16";
 pub const MTU: usize = 1280;
 /// The resolvers used through an exit, so lookups don't stay on the local network.
@@ -38,16 +44,17 @@ pub fn for_devices(slot: u16) -> bool {
 
 /// What the system has been asked for.
 #[derive(Clone, Default)]
-struct Want {
-    address: Option<Ipv4Addr>,
-    offering: bool,
-    using: bool,
+pub(crate) struct Want {
+    pub address: Option<Ipv4Addr>,
+    pub offering: bool,
+    pub using: bool,
     /// Our own ways out while an exit is in use: the UDP socket's port, and the server's addresses.
-    port: u16,
-    servers: Vec<SocketAddr>,
+    pub port: u16,
+    pub servers: Vec<SocketAddr>,
 }
 
 /// What a phone's system is to set up. The include/riftdoor.h that apps are written against explains each.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Settings {
     pub addresses: Vec<String>,
@@ -57,6 +64,7 @@ pub struct Settings {
     pub mtu: usize,
 }
 
+#[cfg(unix)]
 impl Settings {
     fn new(ip: Ipv4Addr, exit: bool) -> Settings {
         let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -69,83 +77,64 @@ impl Settings {
 }
 
 /// Has a phone's system set its tunnel up anew, and gives the interface to use from now on.
+#[cfg(unix)]
 pub type Configure = Box<dyn FnMut(&Settings) -> Result<OwnedFd> + Send + Sync>;
 
 pub struct Tun {
-    /// None until a phone's system has made the interface, which takes an address.
-    fd: Option<AsyncFd<OwnedFd>>,
+    nic: Nic,
     /// None when something else set the interface up: a phone's system, or a test.
     name: Option<String>,
+    #[cfg(unix)]
     phone: Option<Configure>,
-    /// Apple's systems put a 4-byte address family in front of every packet.
-    header: bool,
     want: Want,
 }
 
 impl Tun {
     pub fn create() -> Result<Tun> {
-        let (fd, name) = sys::open().map_err(|e| match e.raw_os_error() {
-            Some(libc::EPERM | libc::EACCES) => "making a network interface needs root: run this with sudo".to_string(),
+        let (nic, name) = sys::open().map_err(|e| match e.kind() {
+            io::ErrorKind::PermissionDenied => format!("making a network interface: {e} ({})", crate::state::AS_ROOT),
             _ => format!("can't make a network interface: {e}"),
         })?;
-        Self::from_fd(fd, Some(name))
+        #[cfg(unix)]
+        return Self::from_fd(nic, Some(name));
+        #[cfg(windows)]
+        Ok(Tun { nic, name: Some(name), want: Want::default() })
     }
 
+    #[cfg(unix)]
     pub fn from_fd(fd: OwnedFd, name: Option<String>) -> Result<Tun> {
-        let mut t = Tun { fd: None, name, phone: None, header: false, want: Want::default() };
-        t.take(fd)?;
-        Ok(t)
+        Ok(Tun { nic: Nic::new(fd)?, name, phone: None, want: Want::default() })
     }
 
+    #[cfg(unix)]
     pub fn phone(configure: Configure) -> Tun {
-        Tun { fd: None, name: None, phone: Some(configure), header: false, want: Want::default() }
+        Tun { nic: Nic { fd: None, header: false }, name: None, phone: Some(configure), want: Want::default() }
     }
 
-    fn take(&mut self, fd: OwnedFd) -> Result<()> {
-        #[cfg(target_vendor = "apple")]
-        {
-            // Its interfaces are sockets connected to the system itself, unlike the ones in tests.
-            self.header = socket2::SockRef::from(&fd).peer_addr().is_ok_and(|a| i32::from(a.family()) == libc::AF_SYSTEM);
-        }
-        unsafe {
-            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-            if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-        }
-        // SAFETY: the AsyncFd owns the descriptor, which stays the same and open for as long as it lives.
-        self.fd = Some(unsafe { AsyncFd::register(fd)? });
-        Ok(())
+    /// For tests, which have no interface.
+    #[cfg(windows)]
+    pub fn from_socket(socket: tokio::net::UdpSocket) -> Tun {
+        Tun { nic: Nic::Socket(socket), name: None, want: Want::default() }
     }
 
     pub fn is_phone(&self) -> bool {
-        self.phone.is_some()
+        #[cfg(unix)]
+        return self.phone.is_some();
+        #[cfg(windows)]
+        false
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(fd) = &self.fd else { return std::future::pending().await };
-        loop {
-            let mut ready = fd.readable().await?;
-            if let Ok(r) = ready.try_io(|fd| read(fd.as_raw_fd(), buf, self.header)) {
-                return r;
-            }
-        }
+        self.nic.recv(buf).await
     }
 
     pub fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.fd.as_ref().map_or(Err(io::ErrorKind::WouldBlock.into()), |fd| read(fd.as_raw_fd(), buf, self.header))
+        self.nic.try_recv(buf)
     }
 
     /// Hands an IPv4 packet to the system. A full queue drops it, as a network would.
     pub fn send(&self, packet: &[u8]) {
-        let Some(fd) = &self.fd else { return };
-        let family = (libc::AF_INET as u32).to_be_bytes();
-        let parts = [
-            libc::iovec { iov_base: family.as_ptr() as *mut _, iov_len: 4 },
-            libc::iovec { iov_base: packet.as_ptr() as *mut _, iov_len: packet.len() },
-        ];
-        let parts = if self.header { &parts[..] } else { &parts[1..] };
-        unsafe { libc::writev(fd.as_raw_fd(), parts.as_ptr(), parts.len() as i32) };
+        self.nic.send(packet);
     }
 
     pub fn set_address(&mut self, ip: Ipv4Addr) -> Result<()> {
@@ -169,10 +158,12 @@ impl Tun {
 
     /// Has a phone's system set everything up at once, the exit included.
     fn configure(&mut self, ip: Ipv4Addr, exit: bool) -> Result<()> {
+        #[cfg(unix)]
         if let Some(configure) = &mut self.phone {
-            let fd = configure(&Settings::new(ip, exit))?;
-            self.take(fd)?;
+            self.nic = Nic::new(configure(&Settings::new(ip, exit))?)?;
         }
+        #[cfg(windows)]
+        let _ = (ip, exit);
         Ok(())
     }
 
@@ -261,44 +252,105 @@ pub fn block() -> Result<()> {
     sys::use_exit("", &Want { using: true, ..Want::default() })
 }
 
-fn read(fd: i32, buf: &mut [u8], header: bool) -> io::Result<usize> {
-    let mut family = [0u8; 4];
-    let parts = [
-        libc::iovec { iov_base: family.as_mut_ptr() as *mut _, iov_len: 4 },
-        libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() },
-    ];
-    let (parts, skip) = if header { (&parts[..], 4) } else { (&parts[1..], 0) };
-    let n = unsafe { libc::readv(fd, parts.as_ptr(), parts.len() as i32) };
-    if n < 0 { Err(io::Error::last_os_error()) } else { Ok((n as usize).saturating_sub(skip)) }
+#[cfg(windows)]
+use sys::Nic;
+
+#[cfg(unix)]
+struct Nic {
+    /// None until a phone's system has made the interface, which takes an address.
+    fd: Option<AsyncFd<OwnedFd>>,
+    /// Apple's systems put a 4-byte address family in front of every packet.
+    header: bool,
+}
+
+#[cfg(unix)]
+impl Nic {
+    fn new(fd: OwnedFd) -> Result<Nic> {
+        // Apple's interfaces are sockets connected to the system itself, unlike the ones in tests.
+        #[cfg(target_vendor = "apple")]
+        let header = socket2::SockRef::from(&fd).peer_addr().is_ok_and(|a| i32::from(a.family()) == libc::AF_SYSTEM);
+        #[cfg(not(target_vendor = "apple"))]
+        let header = false;
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        // SAFETY: the AsyncFd owns the descriptor, which stays the same and open for as long as it lives.
+        Ok(Nic { fd: Some(unsafe { AsyncFd::register(fd)? }), header })
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(fd) = &self.fd else { return std::future::pending().await };
+        loop {
+            let mut ready = fd.readable().await?;
+            if let Ok(r) = ready.try_io(|_| self.try_recv(buf)) {
+                return r;
+            }
+        }
+    }
+
+    fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(fd) = &self.fd else { return Err(io::ErrorKind::WouldBlock.into()) };
+        let mut family = [0u8; 4];
+        let parts = [
+            libc::iovec { iov_base: family.as_mut_ptr() as *mut _, iov_len: 4 },
+            libc::iovec { iov_base: buf.as_mut_ptr() as *mut _, iov_len: buf.len() },
+        ];
+        let (parts, skip) = if self.header { (&parts[..], 4) } else { (&parts[1..], 0) };
+        let n = unsafe { libc::readv(fd.as_raw_fd(), parts.as_ptr(), parts.len() as i32) };
+        if n < 0 { Err(io::Error::last_os_error()) } else { Ok((n as usize).saturating_sub(skip)) }
+    }
+
+    fn send(&self, packet: &[u8]) {
+        let Some(fd) = &self.fd else { return };
+        let family = (libc::AF_INET as u32).to_be_bytes();
+        let parts = [
+            libc::iovec { iov_base: family.as_ptr() as *mut _, iov_len: 4 },
+            libc::iovec { iov_base: packet.as_ptr() as *mut _, iov_len: packet.len() },
+        ];
+        let parts = if self.header { &parts[..] } else { &parts[1..] };
+        unsafe { libc::writev(fd.as_raw_fd(), parts.as_ptr(), parts.len() as i32) };
+    }
 }
 
 const BEGIN: &str = "# riftdoor begin";
 const END: &str = "# riftdoor end";
 
 fn write_names(names: &[(Ipv4Addr, String)]) {
-    let path = "/etc/hosts";
-    let Ok(old) = std::fs::read_to_string(path) else { return };
+    #[cfg(unix)]
+    let path = std::path::Path::new("/etc/hosts");
+    #[cfg(windows)]
+    let path = &sys::system32().join("drivers\\etc\\hosts");
+    let Ok(old) = std::fs::read(path) else { return };
     let new = with_names(&old, names);
     // In place: the file may be a mount of its own (containers), which can't be replaced.
     if new != old
         && let Err(e) = std::fs::write(path, new)
     {
-        eprintln!("{path}: {e}");
+        eprintln!("{}: {e}", path.display());
     }
 }
 
-fn with_names(hosts: &str, names: &[(Ipv4Addr, String)]) -> String {
-    let (mut out, mut ours) = (String::new(), false);
-    for line in hosts.lines() {
-        ours |= line == BEGIN;
+/// In bytes, since a hosts file may be in any encoding, and with the line ends it has.
+fn with_names(hosts: &[u8], names: &[(Ipv4Addr, String)]) -> Vec<u8> {
+    let (mut out, mut ours) = (Vec::new(), false);
+    let end = if hosts.windows(2).any(|w| w == b"\r\n") { "\r\n" } else { "\n" };
+    for line in hosts.split_inclusive(|&b| b == b'\n') {
+        let text = line.trim_ascii_end();
+        ours |= text == BEGIN.as_bytes();
         if !ours {
-            out += &format!("{line}\n");
+            out.extend(line);
+            if !line.ends_with(b"\n") {
+                out.extend(end.as_bytes());
+            }
         }
-        ours &= line != END;
+        ours &= text != END.as_bytes();
     }
     if !names.is_empty() {
-        let lines: String = names.iter().map(|(ip, n)| format!("{ip} {n}.rift\n")).collect();
-        out += &format!("{BEGIN}\n{lines}{END}\n");
+        let lines: String = names.iter().map(|(ip, n)| format!("{ip} {n}.rift{end}")).collect();
+        out.extend(format!("{BEGIN}{end}{lines}{END}{end}").bytes());
     }
     out
 }
@@ -309,33 +361,38 @@ pub fn bypass(socket: &socket2::SockRef<'_>, v6: bool) {
     sys::bypass(socket, v6);
 }
 
-fn output(program: &str, args: &[&str]) -> Result<String> {
+pub(crate) fn output(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program).args(args).stdin(Stdio::null()).output().map_err(|e| format!("{program}: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into());
     }
-    let why = String::from_utf8_lossy(&out.stderr);
+    let why = [out.stderr, out.stdout].concat(); // Windows' tools say it on the second one
+    let why = String::from_utf8_lossy(&why);
     Err(format!("{program} {}: {}", args.join(" "), why.lines().find(|l| !l.trim().is_empty()).unwrap_or("failed")).into())
 }
 
+#[cfg(unix)]
 fn run(command: &str) -> Result<()> {
     let words: Vec<_> = command.split(' ').collect();
     output(words[0], &words[1..]).map(drop)
 }
 
 /// Runs every command, whatever the others do, and gives the first failure. What is there already is fine.
+#[cfg(unix)]
 fn all(commands: &[String]) -> Result<()> {
     let mut failed = commands.iter().filter_map(|c| run(c).err()).filter(|e| !e.to_string().contains("File exists")).collect::<Vec<_>>();
     if failed.is_empty() { Ok(()) } else { Err(failed.remove(0)) }
 }
 
 /// For taking down what may not be there.
+#[cfg(unix)]
 fn quietly(commands: &[String]) {
     let _ = all(commands);
 }
 
 /// The kernel only forwards for everyone or for no one, so what we turn on is turned off again: a note says that it was us.
 /// Not if something else that needs it came along since: containers and virtual machines, which bring a bridge.
+#[cfg(unix)]
 fn forwarding(on: bool, enabled: bool, bridged: bool, set: impl Fn(bool) -> Result<()>) -> Result<()> {
     let note = crate::state::dir().join("forwarding");
     if on && !enabled {
@@ -348,6 +405,7 @@ fn forwarding(on: bool, enabled: bool, bridged: bool, set: impl Fn(bool) -> Resu
     Ok(())
 }
 
+#[cfg(unix)]
 fn pipe(program: &str, args: &[&str], input: &str) -> Result<()> {
     let mut child = Command::new(program)
         .args(args)
@@ -857,11 +915,15 @@ mod tests {
     #[test]
     fn hosts_file_keeps_what_isnt_ours() {
         let names = [(ip(1), "nas".to_string()), (ip(258), "phone".to_string())];
-        let one = with_names("127.0.0.1 localhost\n", &names);
-        assert_eq!(one, format!("127.0.0.1 localhost\n{BEGIN}\n10.213.0.1 nas.rift\n10.213.1.2 phone.rift\n{END}\n"));
+        let one = with_names(b"127.0.0.1 localhost\n", &names);
+        assert_eq!(one, format!("127.0.0.1 localhost\n{BEGIN}\n10.213.0.1 nas.rift\n10.213.1.2 phone.rift\n{END}\n").as_bytes());
         assert_eq!(with_names(&one, &names), one);
-        assert_eq!(with_names(&one, &[]), "127.0.0.1 localhost\n");
-        assert_eq!(with_names(&format!("{one}::1 after\n"), &[]), "127.0.0.1 localhost\n::1 after\n");
+        assert_eq!(with_names(&one, &[]), b"127.0.0.1 localhost\n");
+        assert_eq!(with_names(&[&one, &b"::1 after\n"[..]].concat(), &[]), b"127.0.0.1 localhost\n::1 after\n");
+        // As Windows has it, with a word in an old encoding and no end to the last line.
+        let two = with_names(b"# f\xfcr\r\n::1 x", &names[..1]);
+        assert_eq!(two, [b"# f\xfcr\r\n::1 x\r\n", format!("{BEGIN}\r\n10.213.0.1 nas.rift\r\n{END}\r\n").as_bytes()].concat());
+        assert_eq!(with_names(&two, &[]), b"# f\xfcr\r\n::1 x\r\n");
     }
 
     #[test]
