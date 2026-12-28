@@ -1217,6 +1217,10 @@ impl Node {
     }
 
     fn write_status(&mut self) {
+        // After a logout, nothing about the network stays behind.
+        if matches!(self.dir.join("state.json").try_exists(), Ok(false)) {
+            return;
+        }
         let (names, exit_problem) = (self.names(), self.exit_problem());
         let mut devices: Vec<_> = self
             .peers

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="space">#04070d</color> <!-- behind the door, by day too -->
+    <color name="starlight">#e9f1f5</color>
+    <color name="dust">#a3b4c0</color>
+    <color name="sun">#ffb566</color>
+
+    <color name="back">#f5f1ea</color>
+    <color name="card">#ffffff</color>
+    <color name="line">#d9d2c5</color>
+    <color name="text">#14202a</color>
+    <color name="dim">#53626d</color>
+    <color name="accent">#9a4a00</color>
+    <color name="online">#00795c</color>
+    <color name="bad">#ad2415</color>
+</resources>

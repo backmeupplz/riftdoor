@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Riftdoor</string>
+    <string name="feedback">Send feedback…</string>
+
+    <string name="welcome">A door into your own network</string>
+    <string name="about">Riftdoor joins your phone, computers and servers into one private network, wherever each of them is.</string>
+    <string name="log_in">Log in</string>
+    <string name="sign_up">Create an account</string>
+    <string name="busy">One moment…</string>
+    <string name="email">Email address</string>
+    <string name="password">Password</string>
+    <string name="again">The same password again</string>
+    <string name="code">Two-factor code</string>
+    <string name="mailed_code">Code from our email</string>
+    <string name="mailed">We sent a code to your email address, to make sure that it’s yours. If it doesn’t arrive, leave the code empty and try again for a new one.</string>
+    <string name="wrong_code">That code is wrong, older than 15 minutes, or for another address or password.</string>
+    <string name="name">What to call this device</string>
+    <string name="own_server">Use my own server</string>
+    <string name="server">Its address, https://…</string>
+    <string name="log_in_about">Use the account that your other devices are on.</string>
+    <string name="sign_up_about">The password needs at least 12 characters. It unlocks your network, so nobody can reset it for you, and that includes us. Keep it in a password manager.</string>
+    <string name="missing">Riftdoor needs your email address and password.</string>
+    <string name="different">The two passwords aren’t the same.</string>
+
+    <string name="open">Your network is open</string>
+    <string name="opening">Opening the door…</string>
+    <string name="closed">The door is closed</string>
+    <string name="closed_detail">Turn Riftdoor on to reach your devices.</string>
+    <string name="connecting">Connecting to the server.</string>
+    <string name="waiting">Connecting to the server (%s).</string>
+    <string name="me">The others reach this device at %1$s.rift, or at %2$s.</string>
+    <string name="turn_on">Turn on</string>
+    <string name="turn_off">Turn off</string>
+    <string name="ended">Riftdoor stopped: %s</string>
+    <string name="server_says">There is a problem: %s</string>
+    <string name="running">Riftdoor is on. Tap to see your devices.</string>
+    <string name="channel_running">While Riftdoor is on</string>
+    <string name="channel_ended">When Riftdoor stops by itself</string>
+    <string name="no_thread">the system is out of memory</string>
+    <string name="no_vpn">This device’s Android doesn’t support VPN apps.</string>
+    <string name="not_allowed">Riftdoor can’t run without Android’s permission to be its VPN. If Android didn’t even ask, another app is set as the always-on VPN.</string>
+    <string name="vpn_settings">VPN settings</string>
+    <string name="strangers">A device is signed in to your account that isn’t part of this network. “riftdoor status” on a computer tells you more. If it isn’t yours, change your password.</string>
+
+    <string name="devices">Devices</string>
+    <string name="no_devices">There are no other devices yet. On a Mac or a Linux computer or server, run\n\ncurl -fsSL https://riftdoor.com/install | sh\nsudo riftdoor login\nsudo riftdoor install\n\nriftdoor.com has the same for Windows.</string>
+    <string name="online">online</string>
+    <string name="offline">offline</string>
+    <string name="relay">through the server</string>
+    <string name="direct">direct, %s</string>
+    <string name="traffic">%1$s sent, %2$s received</string>
+    <string name="copy">Copy %s</string>
+    <string name="copied">Copied</string>
+
+    <string name="exit">Internet traffic</string>
+    <string name="no_exit">Goes out directly</string>
+    <string name="exit_about">With a device chosen, everything this one does on the internet goes out through it, and waits while it’s away. A printer or anything else on the local network is out of reach until you choose “Goes out directly”. Apps in a work profile or private space go around it.</string>
+    <string name="no_exits">It can go out through one of your devices, once one offers that. On a Linux computer or a Mac that is always on, run “sudo riftdoor offer-exit on”.</string>
+    <string name="some_exit">the device you chose</string>
+    <string name="exit_away">Internet traffic waits, since %s is away. To go without it, choose “Goes out directly”.</string>
+    <string name="exit_off">Until Riftdoor runs, internet traffic goes out directly, not through %s.</string>
+
+    <string name="phone">This device</string>
+    <string name="rename">Rename</string>
+    <string name="save">Save</string>
+    <string name="always_on">Always-on VPN</string>
+    <string name="always_on_about">In Android’s settings, the gear next to Riftdoor keeps it on. “Block connections without VPN” there also stops traffic from going around your exit. Without an exit, it would cut this device off the internet.</string>
+    <string name="fingerprint">Network fingerprint</string>
+    <string name="fingerprint_about">%s, and the same in “riftdoor status” on all your devices. After you remove one or change the password, the others follow once they’re connected.</string>
+    <string name="log_out">Log out</string>
+    <string name="log_out_about">This device leaves your network. Your account and your other devices stay.</string>
+    <string name="account">%1$s on %2$s</string>
+    <string name="not_confirmed">You’re logged out here, but the server didn’t confirm it (%s). Remove this device from another one with “riftdoor remove”.</string>
+    <string name="delete">Delete account</string>
+    <string name="delete_about">For all your devices, at once</string>
+    <string name="delete_warning">This deletes your account from the server and disconnects all your devices. It can’t be undone.</string>
+    <string name="version">Riftdoor %s, open source under the MIT license</string>
+    <string name="source">Source code</string>
+    <string name="privacy">Privacy</string>
+
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+    <string name="no_app">No app can open %s</string>
+    <string name="no_email">There is no email app here, so the details were copied. Please write to %s.</string>
+</resources>

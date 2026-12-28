@@ -2,7 +2,7 @@
 name: End to end
 on:
   push:
-    paths: [src/**, tests/**, include/**, wintun/**, packaging/**, docs/install.ps1, Cargo.*, flake.*, .github/workflows/e2e.yml]
+    paths: [src/**, tests/**, include/**, android/**, wintun/**, packaging/**, docs/install.ps1, Cargo.*, flake.*, .github/workflows/e2e.yml]
 permissions:
   contents: read
 concurrency:
@@ -29,14 +29,41 @@ jobs:
           packaging/packages.sh dist x86_64-unknown-linux-musl
           tests/packages.sh dist
   android:
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 36] # the oldest that the app runs on, and the one it is made for
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: rustup update stable --no-self-update && ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" packaging/phone.sh android dist
+      - name: The app as it is released, but signed with a key for this run, and the binary for the other end
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup update stable --no-self-update && rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" packaging/phone.sh android
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          android/gradlew -p android assembleRelease
+          "$JAVA_HOME/bin/keytool" -genkeypair -keystore key.p12 -alias key -keyalg RSA -dname CN=test -storepass password
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | tail -1)/apksigner" sign --ks key.p12 --ks-pass pass:password --out riftdoor.apk \
+            android/build/outputs/apk/release/riftdoor-release-unsigned.apk
+      - name: An emulator
+        run: |
+          sudo chmod 666 /dev/kvm
+          image="system-images;android-${{ matrix.api }};google_apis;x86_64" tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          export ANDROID_AVD_HOME="$HOME/avd" # the two tools don't agree on one by themselves
+          mkdir "$ANDROID_AVD_HOME"
+          (yes || true) | "$tools/sdkmanager" emulator platform-tools "$image" >/dev/null
+          echo no | "$tools/avdmanager" create avd -n phone -k "$image" -d pixel_2
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -memory 3072 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >emulator.log 2>&1 &
+          timeout 600 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' ||
+            { tail -50 emulator.log; exit 1; }
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - run: tests/android.py target/x86_64-unknown-linux-musl/release/riftdoor riftdoor.apk
   interface:
     strategy:
       fail-fast: false

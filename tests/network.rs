@@ -830,6 +830,7 @@ async fn a_phone() {
 
     // Until something is in use, it doesn't look at anything by itself.
     assert_eq!(app.call(json!({"do": "name", "name": "pocket"})).await, json!({"ok": null}));
+    assert_eq!(app.call(json!({"do": "status"})).await["ok"]["name"], "pocket", "before the tunnel has heard of it");
     sleep(Duration::from_secs(3)).await;
     assert_eq!(phone.status().name, "my-phone");
     unsafe { phone::riftdoor_changed(app.running) };
@@ -858,6 +859,7 @@ async fn a_phone() {
     phone.until("was offered an exit", |s| s.devices[0].exit).await;
     assert_eq!(app.call(json!({"do": "exit", "name": "nas"})).await, json!({"ok": null}));
     assert!(app.call(json!({"do": "exit", "nmae": "nas"})).await["error"].is_string());
+    assert_eq!(app.call(json!({"do": "status"})).await["ok"]["exit"], "nas");
     unsafe { phone::riftdoor_changed(app.running) };
     let (settings, nic) = app.configured(2).await;
     phone.nic = Some(nic);

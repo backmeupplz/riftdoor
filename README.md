@@ -1,6 +1,6 @@
 # Riftdoor
 
-Riftdoor joins your computers and servers into one private network, wherever each of them is. It is a single static binary of about 4 MB that is both the device and the server, it encrypts everything against quantum computers as well as ordinary ones, and you can use our free cloud or run your own server.
+Riftdoor joins your phones, computers and servers into one private network, wherever each of them is. It is a single static binary of about 4 MB that is both the device and the server, it encrypts everything against quantum computers as well as ordinary ones, and you can use our free cloud or run your own server.
 
 ```sh
 curl -fsSL https://riftdoor.com/install | sh
@@ -15,6 +15,8 @@ irm https://riftdoor.com/install.ps1 | iex
 ```
 
 Before you delete it there, run `riftdoor uninstall`. Otherwise a chosen exit keeps holding traffic back, even after a restart. Windows' own firewall still decides what your other devices reach on this one, so a program there, or even a ping, may need a rule in it.
+
+On Android, install `riftdoor.apk` from the [latest release](https://github.com/backmeupplz/riftdoor/releases/latest), or add this repository to [Plain APK](https://plainapk.com), which keeps it up to date.
 
 It's also [in Homebrew, apt, dnf, the AUR, Nix and Scoop](#packages). Every device then reaches the others at `<name>.rift`:
 
@@ -38,7 +40,8 @@ ssh me@nas.rift
 | Linux (x86-64, ARM64, ARMv7) | Works, and every push tests it end to end: two NATs, the relay, an exit, leaks, and the packages |
 | macOS (Apple silicon, Intel) | Command line only. Every push tests the interface, names, using an exit, being one, and running in the background |
 | Windows 10 and 11 (x86-64, ARM64) | Command line only. Every push tests the installer, the service, names and using an exit without leaks, on Windows 11 (ARM64) and Windows Server (x86-64). It can't be an exit for others yet, and WSL 2 and other virtual machines on it can [get around the exit](DESIGN.md#known-limits) |
-| Android, iPhone and iPad | No apps yet. The library for them is there ([include/riftdoor.h](include/riftdoor.h)). Every push tests it on computers, builds it for Android and checks that it compiles for iOS |
+| Android 8 and later (phones, tablets, foldables) | An app of 3 MB: signing up and in, your devices, names, and using an exit. Every push tests it on emulators with Android 8 and 16, leaks included. It can't be an exit, and what else changes an account (its password, two-factor login, passkeys, removing another device) takes a computer. Logging in takes the password, not a passkey |
+| iPhone and iPad | No app yet. The library for it is there ([include/riftdoor.h](include/riftdoor.h)), and every push checks that it compiles for iOS |
 
 Passkeys need a browser and a password manager or security key with WebAuthn's PRF extension. Every push tests them in Chrome with a simulated authenticator. They belong to the server's domain, so they stop working if it moves to another. Give your own server a name that nothing else runs on or below, such as `riftdoor.example.com`: any page there could ask for the same passkeys.
 
@@ -114,6 +117,6 @@ The first account to sign up is the only one there will ever be, unless you chan
 
 ## Work on it
 
-`cargo test` runs a real server and real devices in one process, without root (as an administrator on Windows). `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs, `tests/packages.sh` installs the packages in some, and `tests/e2e.ps1` installs what `packaging/build.sh` made on a Windows machine. `packaging/phone.sh` builds the library for phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
+`cargo test` runs a real server and real devices in one process, without root (as an administrator on Windows). `tests/e2e.sh` takes a Linux binary and runs it in containers behind two NATs, `tests/packages.sh` installs the packages in some, and `tests/e2e.ps1` installs what `packaging/build.sh` made on a Windows machine. `packaging/phone.sh android && android/gradlew -p android assembleDebug` builds the Android app (with a JDK, and Android's SDK and NDK), and `tests/android.py` drives it on an emulator. `packaging/phone.sh ios` builds the library for Apple's phones. The code lives at [git.borodutch.com/backmeupplz/riftdoor](https://git.borodutch.com/backmeupplz/riftdoor), and GitHub has a read-only mirror.
 
 Questions and feedback: support@borodutch.com. The license is MIT.

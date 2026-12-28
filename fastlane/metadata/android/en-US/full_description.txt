@@ -1,0 +1,14 @@
+Riftdoor joins your phone, computers and servers into one private network, wherever each of them is. Every device has a name of its own, so your home server is nas.rift in your browser at work, on the train and in another country.
+
+• Devices talk to each other directly where the networks between them allow it, and through the server, still sealed, where they don't.
+• Your Linux computers and Macs can offer to be an exit. Choose it here, and everything your phone does on the internet goes out through it. If the exit goes away, traffic waits instead of going out in the open. Android keeps a work profile or private space apart, so apps there go around it.
+• Everything is encrypted with WireGuard, and with keys from ML-KEM-768 on top, so that a recording of your traffic stays closed to a future quantum computer too.
+• The server passes sealed packets that it has no key to. It can't read your traffic or the names of your devices.
+• Riftdoor Cloud is free. If you'd rather not use it, the same small program is also the server, and the app takes its address when you sign in.
+• Always-on VPN and "Block connections without VPN" work, and the app fits phones, tablets and foldables.
+
+You need an email address and a password, and at least one other device to talk to: Riftdoor runs on Linux, Macs and Windows. Being an exit (not on Windows yet), changing the password and turning on two-factor login are done there too.
+
+Riftdoor is new, and nobody outside the project has audited it. It has no trackers and no ads, and it is open source under the MIT license: https://github.com/backmeupplz/riftdoor
+
+Riftdoor uses Android's VpnService. That is how your devices' addresses and, with an exit, your internet traffic go into its encrypted tunnel.

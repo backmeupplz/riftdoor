@@ -82,12 +82,13 @@ try {
   const use = name => async link => {
     await visit(link);
     await shot(name);
-    return until('showed a code', async () => {
-      const code = await shown('code');
-      if (!code) await run(`document.getElementById('go').click()`);
-      else await shot(`${name}-code`);
-      return code;
+    await run(`document.getElementById('go').click()`); // once, or there may be two passkeys, and the wrong one in use
+    const code = await until('showed a code', async () => {
+      if ((await shown('text')).includes('Use it once now')) await run(`document.getElementById('go').click()`);
+      return shown('code');
     });
+    await shot(`${name}-code`);
+    return code;
   };
 
   const password = 'correct-horse-battery';
@@ -131,5 +132,8 @@ try {
 } finally {
   for (const p of running) p.kill();
   await Promise.allSettled(running.map(p => p.done));
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  // Chrome's other processes still write for a moment. All of it again, since maxRetries never looks for new files.
+  await until('let go of its folder', () => {
+    try { rmSync(dir, { recursive: true, force: true }); return true } catch { return false }
+  });
 }

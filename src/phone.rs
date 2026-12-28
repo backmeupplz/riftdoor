@@ -100,7 +100,10 @@ fn call(dir: &Path, command: &str) -> Result<Value> {
     let command = serde_json::from_str(command)?;
     if let Command::Status = command {
         let Ok(s) = state::load(dir) else { return Ok(json!({ "email": null, "server": null, "status": null })) };
-        return Ok(json!({ "email": s.email, "server": s.server, "status": account::read_status(dir).ok() }));
+        let status = account::read_status(dir).ok();
+        let named = |key| status.iter().flat_map(|s| &s.devices).find(|d| d.key == key).map(|d| d.name.clone()).unwrap_or_default();
+        let (name, exit) = (node::clean_name(&s.name), s.exit.map(named));
+        return Ok(json!({ "email": s.email, "server": s.server, "name": name, "exit": exit, "status": status }));
     }
     // Each reads the state, changes it and writes it back.
     static ONE: Mutex<()> = Mutex::new(());

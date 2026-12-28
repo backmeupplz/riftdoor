@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds riftdoor for each TARGET on an x86-64 Linux machine and packs DIST/riftdoor-TARGET.tar.gz, the .deb and .rpm of
-# the Linux ones (packages.sh), and SHA256SUMS. zig is the C compiler and linker for all of them. rustup, zig and
+# the Linux ones (packages.sh), and SHA256SUMS. The target "android" is the app, as DIST/riftdoor-unsigned.apk and .aab:
+# it takes a JDK and Android's SDK and NDK. zig is the C compiler and linker for the others. rustup, zig and
 # cargo-zigbuild are pinned by checksum here, Rust by RUST.
 #   RUST=1.100.1 packaging/build.sh dist x86_64-unknown-linux-musl aarch64-apple-darwin
 set -eu
@@ -13,12 +14,21 @@ get zig.tar.xz 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a 
 get zigbuild.tar.xz f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8 https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.25.0/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz
 export CARGO_HOME="$tools/cargo" RUSTUP_HOME="$tools/rustup" PATH="$tools/cargo/bin:$tools/zig:$PATH"
 chmod +x "$tools/rustup-init"
-"$tools/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST" $(printf -- '--target %s ' "$@")
+"$tools/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST"
 mkdir "$tools/zig"
 tar -xJf "$tools/zig.tar.xz" -C "$tools/zig" --strip-components 1
 tar -xJf "$tools/zigbuild.tar.xz" -C "$tools/cargo/bin" --strip-components 1 cargo-zigbuild-x86_64-unknown-linux-musl/cargo-zigbuild
 mkdir -p "$dist"
 for t in "$@"; do
+  if [ "$t" = android ]; then
+    packaging/phone.sh android
+    android/gradlew -p android --no-daemon assembleRelease bundleRelease
+    cp android/build/outputs/apk/release/riftdoor-release-unsigned.apk "$dist/riftdoor-unsigned.apk"
+    cp android/build/outputs/bundle/release/riftdoor-release.aab "$dist/riftdoor-unsigned.aab"
+    [ "$(unzip -l "$dist/riftdoor-unsigned.apk" | grep -c 'lib/.*/libriftdoor.so')" = 3 ]
+    continue
+  fi
+  rustup target add "$t"
   # Stripped by the linker: stripping a Mac binary afterwards would break the signature Apple's chips insist on.
   bin=riftdoor flags="-C link-arg=-s"
   case $t in *-windows-*) bin=riftdoor.exe ;; esac

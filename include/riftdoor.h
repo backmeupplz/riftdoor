@@ -18,17 +18,19 @@ extern "C" {
  *
  *   {"do": "sign_in", "new": true, "email": "...", "password": "...", "name": "What to call this phone"}
  *       Makes an account; without "new" it adds this phone to one. "server" is one's own server's address, if any, and
- *       "code" the two-factor code, or for a new account the one from the mail. The answer is the phone's name as others will see it, except that a second phone
- *       of the same name gets a number, which "status" has once the tunnel is up. Takes 64 MB for a moment, which an
- *       extension on iOS doesn't have: call it from the app.
+ *       "code" the two-factor code, or for a new account the one from the mail. The answer is the phone's name as others
+ *       will see it, except that a second phone of the same name gets a number, which "status" has once the tunnel is
+ *       up. Takes 64 MB for a moment, which an extension on iOS doesn't have: call it from the app.
  *   {"do": "status"}
- *       {"email": ..., "server": ..., "status": {"connected": true, "name": ..., "ip": ..., "note": "", "devices":
- *       [{"name", "ip", "online", "exit", "using_exit", "path", "sent", "received"}, ...], "exit_problem": why no
- *       traffic goes through the exit that was chosen, "network": the same on every device or the server is lying
- *       (one that was off when a device was removed or the password changed has the old one until it's connected),
- *       "strangers": [ids of devices that aren't part of this network]}}, with "email" null while
+ *       {"email": ..., "server": ..., "name": what this phone was last named, "exit": the device that was chosen as the
+ *       exit, null for none and "" if it is no longer there, "status": {"connected": true, "name": ..., "ip": ...,
+ *       "note": "", "devices": [{"name", "ip", "online", "exit", "using_exit", "path", "sent", "received"}, ...],
+ *       "exit_problem": why no traffic goes through the exit that was chosen, "network": the same on every device or the
+ *       server is lying (one that was off when a device was removed or the password changed has the old one until it's
+ *       connected), "strangers": [ids of devices that aren't part of this network]}}, with "email" null while
  *       signed out and "status" null before the first start. Only reads files, and is current to about 3 seconds while
  *       traffic flows. If the system killed the tunnel it still says "connected", so ask the system whether it runs.
+ *       What is in "status" is from when it last did: only "name" and "exit" are the choices as they are now.
  *   {"do": "exit", "name": "nas"}     sends all internet traffic through that device; null for none
  *   {"do": "name", "name": "phone"}   renames this phone
  *   {"do": "log_out"}                 removes this phone from the account, and the account from this phone even if the

@@ -1,8 +1,9 @@
 # Pushing a tag that matches Cargo.toml (`git tag -s v0.1.0 -m v0.1.0 && git push origin v0.1.0`; only the owner can push
-# v* tags) builds the static binary for every platform, and the .deb and .rpm, and puts them on a release here, with
-# SHA256SUMS. Then a maintainer runs packaging/sign.sh, which adds SHA256SUMS.sig, by the release key whose public half is
-# in docs/install, and packaging/publish.sh, which updates the package managers. Their keys are never here: dependencies'
-# code runs in this job, and any branch's workflow could ask for a secret.
+# v* tags) builds the static binary for every platform, the .deb and .rpm, and the Android app, and puts them on a release
+# here, with SHA256SUMS.unsigned. Then a maintainer runs packaging/sign.sh, which adds the signed app, SHA256SUMS and
+# SHA256SUMS.sig, by the release key whose public half is in docs/install, and packaging/publish.sh, which updates the
+# package managers. Their keys are never here: dependencies' code runs in this job, and any branch's workflow could ask
+# for a secret.
 #
 # The tag reaches the GitHub mirror too, whose own workflow (.github/workflows/release.yml) waits for the signature and
 # copies these files to a GitHub release, where docs/install downloads them, and to the ghcr.io image. So GitHub holds no
@@ -12,13 +13,13 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.forgejo/workflows/release.yml, packaging/**]
+    paths: [.forgejo/workflows/release.yml, packaging/**, android/build.gradle.kts]
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   RUST: 1.100.1
-  TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm
+  TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-gnu aarch64-pc-windows-gnullvm android
 jobs:
   build:
     if: github.event_name == 'push' || github.event.pull_request.user.login == 'backmeupplz'
@@ -37,6 +38,14 @@ jobs:
       - name: The tag matches Cargo.toml
         if: github.event_name == 'push'
         run: '[ "v$(sed -n "s/^version = \"\(.*\)\"$/\1/p" Cargo.toml | head -1)" = "$GITHUB_REF_NAME" ]'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platforms;android-36 build-tools;36.0.0 ndk;28.2.13676358
+      - run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - name: Build
         if: env.RELEASED != '1'
         run: packaging/build.sh dist $TARGETS
@@ -55,7 +64,8 @@ jobs:
           for old in $(echo "$assets" | python3 -c 'import json,sys; [print(a["id"]) for a in json.load(sys.stdin)]'); do
             api -X DELETE "$API/$id/assets/$old"
           done
+          mv dist/SHA256SUMS dist/SHA256SUMS.unsigned
           # The sums last: packaging/sign.sh waits for them.
-          for f in dist/riftdoor-* dist/SHA256SUMS; do
+          for f in dist/riftdoor-* dist/SHA256SUMS.unsigned; do
             api -o /dev/null -F "attachment=@$f" "$API/$id/assets?name=$(basename "$f")"
           done

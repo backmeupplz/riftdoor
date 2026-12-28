@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="root" type="id" />
+    <item name="first" type="id" />
+    <item name="second" type="id" />
+    <item name="third" type="id" />
+    <item name="email" type="id" />
+    <item name="password" type="id" />
+    <item name="again" type="id" />
+    <item name="code" type="id" />
+    <item name="name" type="id" />
+    <item name="server" type="id" />
+    <item name="submit" type="id" />
+</resources>

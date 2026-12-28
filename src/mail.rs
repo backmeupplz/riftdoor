@@ -73,7 +73,7 @@ impl Mail {
             "From: Riftdoor <{from}>\r\nTo: <{to}>\r\nSubject: Your Riftdoor code is {code}\r\nDate: {date}\r\n\
              Message-ID: <{id}@{domain}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
              Someone, probably you, is making a Riftdoor account with this email address.\r\n\
-             To finish, type this code where you ran riftdoor signup:\r\n\r\n\
+             To finish, type this code where you're signing up:\r\n\r\n\
              {code}\r\n\r\n\
              It works for 15 minutes. If this wasn't you, ignore this mail and no account\r\nis made. Don't give the code to anyone.\r\n.\r\n"
         );
