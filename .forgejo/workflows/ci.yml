@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
-    paths: ["**", "!*.md", "!docs/**"]
+    paths: ["**", "!*.md", "!docs/**", "!art/**"]
   pull_request:
 
 concurrency:

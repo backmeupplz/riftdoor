@@ -1,6 +1,7 @@
 target/
 .git/
 docs/
+art/
 tests/
 android/
 apple/

@@ -2,130 +2,199 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Riftdoor: a post-quantum private network for all your devices</title>
-<meta name="description" content="Riftdoor joins your computers and servers into one private network with a single 4 MB program. It's open source, post-quantum and free, on our cloud or on your own server.">
+<meta name="description" content="Riftdoor joins your phones, computers and servers into one private network with a single 4 MB program. It's free, open source and post-quantum.">
 <link rel="canonical" href="https://riftdoor.com/">
-<meta name="theme-color" content="#04070d">
-<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#55979f" media="(orientation: portrait)">
+<meta name="theme-color" content="#b3c3b8">
+<meta name="color-scheme" content="light">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-<link rel="preload" href="/fonts/chakra-petch-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="preload" href="/fonts/anybody.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
-<script src="/rift.js" defer></script>
+<script src="/rift.js" type="module"></script>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Riftdoor">
 <meta property="og:url" content="https://riftdoor.com/">
-<meta property="og:title" content="Riftdoor: a door that opens into your own network">
-<meta property="og:description" content="One private network for all your devices, in a single 4 MB program. Open source, post-quantum and free, on our cloud or your own server.">
-<meta property="og:image" content="https://riftdoor.com/og.png">
+<meta property="og:title" content="Riftdoor: a post-quantum private network for all your devices">
+<meta property="og:description" content="A single 4 MB program puts your devices on one network, wherever they are. It's free for up to 1,000 of them, on our cloud or on your own server.">
+<meta property="og:image" content="https://riftdoor.com/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A glowing door standing open in deep space, with a warm room and a small home server behind it">
+<meta property="og:image:alt" content="“A door that opens into your own network”, next to a door standing open among pale dunes at dusk. Behind it is a warm room with a lamp, a small home server and a black cat.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Riftdoor: a door that opens into your own network">
-<meta name="twitter:description" content="One private network for all your devices, in a single 4 MB program. Open source, post-quantum and free.">
-<meta name="twitter:image" content="https://riftdoor.com/og.png">
-<meta name="twitter:image:alt" content="A glowing door standing open in deep space, with a warm room and a small home server behind it">
+<meta name="twitter:title" content="Riftdoor: a post-quantum private network for all your devices">
+<meta name="twitter:description" content="A single 4 MB program puts your devices on one network, wherever they are. It's free for up to 1,000 of them, on our cloud or on your own server.">
+<meta name="twitter:image" content="https://riftdoor.com/og.jpg">
+<meta name="twitter:image:alt" content="“A door that opens into your own network”, next to a door standing open among pale dunes at dusk. Behind it is a warm room with a lamp, a small home server and a black cat.">
 </head>
 <body>
-<canvas id="space" aria-hidden="true"></canvas>
 <header>
-  <a class="name" href="/"><svg viewBox="0 0 24 32" aria-hidden="true"><path d="M3 30V5l18-3v28z"/></svg>Riftdoor</a>
+  <a href="/">Riftdoor</a>
   <nav>
+    <a href="#install">Install</a>
     <a href="#server">Your own server</a>
     <a href="https://github.com/backmeupplz/riftdoor">Source</a>
-    <a class="feedback" href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">Send feedback…</a>
   </nav>
+  <a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">Send feedback…</a>
 </header>
 <main>
-<section class="hero">
+<div id="walk">
+  <div class="stage"><canvas aria-hidden="true"></canvas></div>
+
+  <section id="outside">
+    <picture><source media="(orientation: portrait)" srcset="/scene/0-tall.webp"><img src="/scene/0.webp" alt="" fetchpriority="high"></picture>
+    <a id="door" href="#home" aria-label="Walk in through the door"></a>
+    <div>
+      <h1>A door that opens into your own network, from anywhere</h1>
+      <p class="lead">Riftdoor joins your phones, computers and servers into one private network, encrypted against quantum computers too. It's a single 4&nbsp;MB program, and it's free for up to 1,000 devices.</p>
+      <fieldset>
+        <legend>Your system</legend>
+        <input type="radio" name="os" id="unix" checked><label for="unix">Linux &amp; Mac</label>
+        <input type="radio" name="os" id="windows"><label for="windows">Windows</label>
+        <input type="radio" name="os" id="android"><label for="android">Android</label>
+        <div class="command"><code>curl -fsSL https://riftdoor.com/install | sh</code><button type="button" disabled>Copy</button></div>
+        <div class="command"><code>irm https://riftdoor.com/install.ps1 | iex</code><button type="button" disabled>Copy</button></div>
+        <div class="command"><code>riftdoor.apk</code><a class="button" href="https://github.com/backmeupplz/riftdoor/releases/latest">Download</a></div>
+        <p>Paste it into a terminal, or pick <a href="#install">your package manager</a>.</p>
+        <p>Paste it into a terminal opened as administrator, or pick <a href="#install">Scoop</a>.</p>
+        <p>It's in the latest release, for Android 8 and later, on phones, tablets and foldables.</p>
+      </fieldset>
+    </div>
+  </section>
+
+  <section id="home">
+    <picture><source media="(orientation: portrait)" srcset="/scene/1-tall.webp"><img src="/scene/1.webp" alt="" loading="lazy"></picture>
+    <div>
+      <h2>Every device answers at its own name, as if it stood next to you</h2>
+      <ol>
+        <li><code>sudo riftdoor signup</code> Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>, with that password or a passkey.</li>
+        <li><code>sudo riftdoor install</code> Riftdoor now runs in the background, and starts with the machine.</li>
+        <li><code>ssh me@nas.rift</code> The box on that sideboard is yours from wherever you are.</li>
+      </ol>
+      <p>Windows needs no <code>sudo</code>, and the Android app needs no commands.</p>
+    </div>
+  </section>
+
+  <section id="locks">
+    <picture><source media="(orientation: portrait)" srcset="/scene/2-tall.webp"><img src="/scene/2.webp" alt="" loading="lazy"></picture>
+    <div>
+      <h2>Recording your traffic today won't help anyone tomorrow</h2>
+      <p>Traffic travels in WireGuard tunnels, and each pair of devices also agrees on a fresh key with ML-KEM-768, the post-quantum standard, every hour. A future quantum computer that breaks WireGuard's own key exchange still finds a locked door.</p>
+      <p class="try"><button type="button" id="quantum">Let a quantum computer try</button> <span role="status"></span></p>
+    </div>
+  </section>
+
+  <section id="hall">
+    <picture><source media="(orientation: portrait)" srcset="/scene/3-tall.webp"><img src="/scene/3.webp" alt="" loading="lazy"></picture>
+    <div>
+      <h2>The server passes sealed packets it has no key to</h2>
+      <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network. When you remove a device, the others get a new key, and nothing sent under that one opens with the old.</p>
+      <p>Passkeys are optional and the one exception: they work on a page the server gives your browser, so you trust that page while it's open.</p>
+    </div>
+  </section>
+
+  <section id="terrace">
+    <picture><source media="(orientation: portrait)" srcset="/scene/4-tall.webp"><img src="/scene/4.webp" alt="" loading="lazy"></picture>
+    <div>
+      <h2>Your traffic can leave through any device you trust</h2>
+      <p>Offer one device as an exit, pick it on another, and all of that one's internet traffic goes out through it, name lookups included. If the exit goes away, or Riftdoor stops, traffic waits instead of going out in the open.</p>
+    </div>
+  </section>
+
+  <section id="doors">
+    <picture><source media="(orientation: portrait)" srcset="/scene/5-tall.webp"><img src="/scene/5.webp" alt="" loading="lazy"></picture>
+    <div>
+      <h2>Devices talk to each other directly whenever they can</h2>
+      <p>Riftdoor finds a way through home routers on both ends, so a file goes straight from one device to the other. Where a network blocks that, it goes through the server, still sealed, over the same port as the web.</p>
+    </div>
+  </section>
+</div>
+
+<section id="install">
   <div>
-    <h1>A door that opens into your own network, from anywhere</h1>
-    <p class="lead">Riftdoor joins your computers and servers into one private network, however far apart they are. It's a single 4&nbsp;MB program, everything it sends is encrypted against quantum computers too, and it's free for up to 1,000 devices.</p>
-    <div class="command"><code id="install">curl -fsSL https://riftdoor.com/install | sh</code><button type="button" data-copy="install">Copy</button></div>
-    <p class="small">That's for Linux and Macs. On Windows, in a terminal opened as administrator:</p>
-    <div class="command"><code id="install-windows">irm https://riftdoor.com/install.ps1 | iex</code><button type="button" data-copy="install-windows">Copy</button></div>
-    <p class="small">It's also in <a href="https://github.com/backmeupplz/riftdoor#packages">Homebrew, apt, dnf, the AUR, Nix and Scoop</a>. Computers use it from the command line. <a href="https://github.com/backmeupplz/riftdoor/releases/latest">Android</a> phones, tablets and foldables have an app, and one for iPhone, iPad and the Mac's menu bar is on its way to the App Store.</p>
+    <h2>Install it the way you install everything else</h2>
+    <p>Whichever you choose, <code>sudo riftdoor signup</code> or <code>login</code> and then <code>sudo riftdoor install</code> put the device on your network and keep it there. NixOS does the last part with a module.</p>
   </div>
-  <button type="button" id="door" aria-pressed="true" aria-label="A door in space. Press to close or open it.">
-    <svg viewBox="0 0 440 560" aria-hidden="true">
-      <defs>
-        <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd98a"/><stop offset="1" stop-color="#ff8a4c"/></linearGradient>
-        <linearGradient id="spill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffb566" stop-opacity=".55"/><stop offset="1" stop-color="#ffb566" stop-opacity="0"/></linearGradient>
-        <radialGradient id="lamp"><stop offset="0" stop-color="#fffbe6"/><stop offset="1" stop-color="#fff1b8" stop-opacity="0"/></radialGradient>
-        <filter id="glow" x="-60%" y="-40%" width="220%" height="180%"><feGaussianBlur stdDeviation="22"/></filter>
-        <clipPath id="frame"><path d="M110 40h220v420H110z"/></clipPath>
-      </defs>
-      <path class="halo" d="M104 34h232v432H104z" fill="#ff9a50" filter="url(#glow)"/>
-      <path class="light" d="M110 460h220l90 100H20z" fill="url(#spill)"/>
-      <g clip-path="url(#frame)">
-        <path d="M110 40h220v420H110z" fill="url(#wall)"/>
-        <path d="M110 392h220v68H110z" fill="#7a3324"/>
-        <path d="M110 392h220v5H110z" fill="#5c241b"/>
-        <g class="window"><path d="M140 96h84v96h-84z" fill="#143a52"/><circle cx="200" cy="122" r="9" fill="#ffe9b0"/><path d="M140 170l26-22 20 16 18-12 20 18v22h-84z" fill="#0d2737"/><path d="M182 96v96M140 144h84" stroke="#8c3d27" stroke-width="5"/><path d="M140 96h84v96h-84z" fill="none" stroke="#8c3d27" stroke-width="7"/></g>
-        <circle cx="286" cy="236" r="78" fill="url(#lamp)" class="lamplight"/>
-        <path d="M264 226l10-30h24l10 30z" fill="#c2402b"/><path d="M286 226v92" stroke="#5c241b" stroke-width="5"/>
-        <path d="M134 318h178v12H134z" fill="#5c241b"/><path d="M146 330v64M300 330v64" stroke="#5c241b" stroke-width="9"/>
-        <g><path d="M152 262h52v56h-52z" rx="4" fill="#23303a"/><path d="M159 270h38v10h-38zM159 285h38v10h-38zM159 300h38v10h-38z" fill="#36485a"/><circle class="led" cx="191" cy="275" r="2.6"/><circle class="led two" cx="191" cy="290" r="2.6"/><circle class="led three" cx="191" cy="305" r="2.6"/></g>
-        <g class="cat"><path d="M222 318c-3-20 6-31 20-31s23 11 20 31z" fill="#241a20"/><path d="M229 278l3-13 7 7h7l7-7 2 13c2 12-26 12-26 0z" fill="#241a20"/><circle cx="237" cy="280" r="1.8" fill="#7dffcf"/><circle cx="248" cy="280" r="1.8" fill="#7dffcf"/><path class="tail" d="M260 312c14 2 16-10 12-20" fill="none" stroke="#241a20" stroke-width="6" stroke-linecap="round"/></g>
-      </g>
-      <g class="leaf"><path d="M110 40h220v420H110z" fill="#1b2733"/><path d="M130 66h180v150H130zM130 240h180v196H130z" fill="none" stroke="#33475a" stroke-width="4"/><circle cx="308" cy="252" r="8" fill="#ffb566"/></g>
-      <path class="rim" d="M110 40h220v420H110z" fill="none" stroke="#ffd9a0" stroke-width="5"/>
-      <g class="ship"><path d="M20 486l14-34h58l14 34z" fill="#2a3a48"/><path d="M36 456h54l9 24H27z" fill="#7dffcf" opacity=".85"/><path d="M12 486h102v7H12z" fill="#445a6c"/></g>
-      <g class="packets" fill="#7dffcf"><circle r="4"/><circle r="4"/><circle r="4"/></g>
-    </svg>
-  </button>
-</section>
-
-<section class="steps">
-  <h2>Three commands join a device to your network</h2>
-  <ol>
-    <li><code>sudo riftdoor signup</code><p>Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>, with that password or a passkey, and Windows needs no <code>sudo</code>.</p></li>
-    <li><code>sudo riftdoor install</code><p>Riftdoor now runs in the background, and starts with the machine.</p></li>
-    <li><code>ssh me@nas.rift</code><p>Every device answers at its own name, as if it stood next to you.</p></li>
-  </ol>
-</section>
-
-<section class="facts">
-  <article>
-    <h2>Recording your traffic today won't help anyone tomorrow</h2>
-    <p>Traffic travels in WireGuard tunnels, and each pair of devices also agrees on a fresh key with ML-KEM-768, the post-quantum standard, every hour. A future quantum computer that breaks WireGuard's own key exchange still finds a locked door.</p>
-  </article>
-  <article>
-    <h2>The server passes sealed packets it has no key to</h2>
-    <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network. When you remove a device, the others get a new key, and nothing sent under that one opens with the old. Passkeys are optional and the one exception: they work on a page the server gives your browser, so you trust that page while it's open.</p>
-  </article>
-  <article>
-    <h2>Your traffic can leave through any device you trust</h2>
-    <p>Offer one device as an exit, pick it on another, and all of that one's internet traffic goes out through it, name lookups included. If the exit goes away, or Riftdoor stops, traffic waits instead of going out in the open.</p>
-  </article>
-  <article>
-    <h2>Devices talk to each other directly whenever they can</h2>
-    <p>Riftdoor finds a way through home routers on both ends, so a file goes straight from one device to the other. Where a network blocks that, it goes through the server, still sealed, over the same port as the web.</p>
-  </article>
+  <ul>
+    <li><b>Homebrew</b> <code>brew install backmeupplz/tap/riftdoor</code> <button type="button" disabled>Copy</button></li>
+    <li><b>Scoop</b> <code>scoop bucket add riftdoor https://github.com/backmeupplz/<wbr>scoop-bucket; <br>scoop install riftdoor/riftdoor</code> <button type="button" disabled>Copy</button></li>
+    <li><b>Debian, Ubuntu and Raspberry Pi OS</b> <span>Four lines add the repository to apt.</span> <a class="button" href="https://github.com/backmeupplz/riftdoor#packages">See them</a></li>
+    <li><b>Fedora</b> <span>One file adds the repository to dnf.</span> <a class="button" href="https://github.com/backmeupplz/riftdoor#packages">See it</a></li>
+    <li><b>Arch Linux</b> <span>It's <code>riftdoor-bin</code> in the AUR.</span> <a class="button" href="https://aur.archlinux.org/packages/riftdoor-bin">Open</a></li>
+    <li><b>NixOS</b> <span>The flake <code>github:backmeupplz/riftdoor</code> has a module.</span> <a class="button" href="https://github.com/backmeupplz/riftdoor#packages">See how</a></li>
+    <li><b>Android 8 and later</b> <span>Get the app here, or let <a href="https://plainapk.com">Plain APK</a> keep it up to date.</span> <a class="button" href="https://github.com/backmeupplz/riftdoor/releases/latest">Download</a></li>
+    <li><b>iPhone, iPad and the Mac's menu bar</b> <span>The app is on its way to the App Store.</span></li>
+  </ul>
 </section>
 
 <section id="server">
   <h2>Use our cloud for free, or run the same program as your own server</h2>
-  <p>Riftdoor Cloud is free for everyone, for up to 1,000 devices each. If you'd rather not use it, the binary you already have is also the server, and it needs a few megabytes of memory:</p>
-  <div class="command"><code id="serve">docker run -d --name riftdoor -v riftdoor:/data -p 127.0.0.1:8080:8080 -p 7433:7433/udp ghcr.io/backmeupplz/riftdoor</code><button type="button" data-copy="serve">Copy</button></div>
-  <p>Put HTTPS in front of it and add <code>--server https://vpn.example.com</code> when you sign up. The <a href="https://github.com/backmeupplz/riftdoor#run-the-server">README</a> has the details.</p>
+  <article>
+    <img src="/scene/cloud.webp" width="1400" height="1050" alt="A red door standing open on a cloud, with two sealed parcels and a black cat in front of it" loading="lazy">
+    <h3>Riftdoor Cloud</h3>
+    <p>It's free for everyone, for up to 1,000 devices each, and it's what <code>riftdoor signup</code> uses unless you say otherwise.</p>
+  </article>
+  <article>
+    <img src="/scene/house.webp" width="1400" height="1050" alt="A small house with an open teal door and the name vpn.example.com above it. A server blinks behind the attic window, and the cat sits on the roof" loading="lazy">
+    <h3>Your own server</h3>
+    <p>The binary you already have is also the server, and it needs a few megabytes of memory:</p>
+    <div class="command"><code>docker run -d --name riftdoor <span>-v riftdoor:/data</span> <span>-p 127.0.0.1:8080:8080</span> <span>-p 7433:7433/udp</span> <span>ghcr.io/backmeupplz/riftdoor</span></code><button type="button" disabled>Copy</button></div>
+    <p>Put HTTPS in front of it and add <code>--server https://vpn.example.com</code> when you sign up. The <a href="https://github.com/backmeupplz/riftdoor#run-the-server">README</a> has the details.</p>
+  </article>
 </section>
 
-<section class="honest">
-  <h2>What it doesn't do yet</h2>
-  <p>Riftdoor is new. The app for iPhone, iPad and Mac is still on its way to the App Store. A Windows computer can use an exit but not be one, and there are no rules about which of your devices may reach which, no subnet routing and no IPv6 inside the network. Passkeys work, but only with password managers and security keys new enough to unlock an encryption key. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
+<section id="not-yet">
+  <div>
+    <h2>What it doesn't do yet</h2>
+    <p>Riftdoor is new. If you need any of these today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
+  </div>
+  <ul>
+    <li>The app for iPhone, iPad and Mac is still on its way to the App Store.</li>
+    <li>Windows computers and phones can use an exit but not be one.</li>
+    <li>There are no rules about which of your devices may reach which.</li>
+    <li>There is no subnet routing, and no IPv6 inside the network.</li>
+    <li>Passkeys work only with password managers and security keys new enough to unlock an encryption key.</li>
+    <li>Nobody outside the project has audited it.</li>
+  </ul>
 </section>
 
 <section id="privacy">
   <h2>What Riftdoor Cloud knows about you</h2>
-  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), a second hash and sealed key for each passkey you add, and for each device a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with. When you sign up, Mailgun delivers a mail with a code that shows the address is yours. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. None of it is sold, or used for anything but running your network. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code>, or “Delete Account” in the apps, deletes everything on the server at once, and backups of it expire later.</p>
+  <dl>
+    <div>
+      <dt>What it stores</dt>
+      <dd>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), and a second hash and sealed key for each passkey you add. For each device it stores a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with.</dd>
+    </div>
+    <div>
+      <dt>What it sees while you're connected</dt>
+      <dd>It sees your IP address, which of your devices talk to each other and when, and how much goes through the relay. It keeps no log of that.</dd>
+    </div>
+    <div>
+      <dt>What happens with it</dt>
+      <dd>None of it is sold, or used for anything but running your network. When you sign up, Mailgun delivers a mail with a code that shows the address is yours.</dd>
+    </div>
+    <div>
+      <dt>How to delete it</dt>
+      <dd><code>sudo riftdoor delete-account</code>, or “Delete Account” in the apps, deletes everything on the server at once, and backups of it expire later.</dd>
+    </div>
+    <div>
+      <dt>What this website knows</dt>
+      <dd>This website has no cookies and no trackers.</dd>
+    </div>
+  </dl>
 </section>
 </main>
 <footer>
-  <p>Riftdoor is open source under the MIT license.</p>
-  <p><a href="https://github.com/backmeupplz/riftdoor">Source</a> <a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">support@borodutch.com</a></p>
+  <img src="/scene/night.webp" width="2400" height="960" alt="The same door at night, shut, with light around its edges and the cat waiting on the doormat" loading="lazy">
+  <div>
+    <p>Riftdoor is open source under the MIT license.</p>
+    <p><a href="https://github.com/backmeupplz/riftdoor">Source</a> <a href="https://github.com/backmeupplz/riftdoor#readme">README</a> <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">Design notes</a></p>
+    <p><a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">support@borodutch.com</a></p>
+  </div>
 </footer>
 </body>
 </html>

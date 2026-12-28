@@ -1,71 +1,163 @@
-@font-face { font-family: Chakra; src: url(/fonts/chakra-petch-400.woff2) format("woff2"); font-weight: 400; font-display: swap }
-@font-face { font-family: Chakra; src: url(/fonts/chakra-petch-600.woff2) format("woff2"); font-weight: 600; font-display: swap }
-:root { --space: #04070d; --text: #e9f1f5; --dim: #a3b4c0; --sun: #ffb566; --mint: #7dffcf; --line: #22303c }
+/* The two overrides put this face's letters in the middle of their line, so they sit in the middle of buttons too. */
+@font-face { font-family: Anybody; src: url(/fonts/anybody.woff2) format("woff2"); font-weight: 100 900; font-stretch: 50% 150%; font-display: swap; ascent-override: 83.5%; descent-override: 20%; line-gap-override: 0% }
+:root { --ink: #12303a; --paper: #fff6e6; --teal: #1d4a55; --lamp: #ffdc98; --page: max(24px, 50vw - 620px) }
 * { box-sizing: border-box; margin: 0 }
-html { background: var(--space); scroll-behavior: smooth }
-body { color: var(--text); font: 400 18px/1.6 Chakra, system-ui, sans-serif; -webkit-font-smoothing: antialiased }
-#space { position: fixed; inset: 0; width: 100%; height: 100%; z-index: -1 }
-a { color: var(--mint); text-underline-offset: 4px }
-a:hover { color: #fff }
-:focus-visible { outline: 3px solid var(--mint); outline-offset: 4px; border-radius: 4px }
-header, main, footer { width: min(1160px, 100% - 48px); margin-inline: auto }
-header { display: flex; flex-wrap: wrap; gap: 12px 32px; align-items: center; justify-content: space-between; padding: 28px 0 }
-.name { display: flex; gap: 12px; align-items: center; color: var(--text); font-weight: 600; font-size: 24px; text-decoration: none }
-.name svg { height: 30px; fill: var(--sun); filter: drop-shadow(0 0 8px #ff9a50) }
-nav { display: flex; flex-wrap: wrap; gap: 10px 24px; align-items: center }
-nav a { color: var(--dim); text-decoration: none }
-nav .feedback { color: var(--space); background: var(--sun); padding: 6px 14px; border-radius: 6px; font-weight: 600 }
-nav .feedback:hover { background: #ffd19b }
-h1 { font-size: clamp(38px, 5.6vw, 70px); line-height: 1.06; font-weight: 600; letter-spacing: -.02em; text-wrap: balance }
-h2 { font-size: clamp(25px, 2.7vw, 34px); line-height: 1.2; font-weight: 600; text-wrap: balance }
-.hero { display: grid; grid-template-columns: 1.15fr 1fr; gap: 24px 56px; align-items: center; min-height: min(780px, 86vh); padding-bottom: 40px }
-.hero > div { min-width: 0 }
-.lead { font-size: 21px; margin: 26px 0 32px; max-width: 34em }
-.small { color: var(--dim); font-size: 16px; margin-top: 16px }
-.small + .command { margin-top: 10px }
-code { font: 400 .92em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace }
-p code, li p code { color: var(--sun) }
-.command { display: flex; border: 1px solid var(--line); border-radius: 8px; background: #0a1119; overflow: hidden }
-.command code { flex: 1; min-width: 0; padding: 16px 18px; overflow-x: auto; white-space: nowrap; font-size: 15px }
-.command button { font: 600 16px Chakra, system-ui, sans-serif; color: var(--space); background: var(--mint); border: 0; padding: 0 20px; cursor: pointer; min-width: 92px }
-.command button:hover { background: #fff }
-#door { background: none; border: 0; padding: 0; cursor: pointer; color: inherit; justify-self: center; width: min(100%, 470px) }
-#door svg { width: 100%; display: block; overflow: visible }
-.leaf { transform-origin: 110px 0; transform: scaleX(.13) skewY(9deg); transition: transform 1.1s cubic-bezier(.3, 1.25, .5, 1) }
-.halo, .light { transition: opacity .8s }
-.halo { opacity: .8 }
-[aria-pressed=false] .leaf { transform: none }
-[aria-pressed=false] .halo { opacity: .16 }
-[aria-pressed=false] .light, [aria-pressed=false] .packets { opacity: 0 }
-.led { fill: var(--mint); animation: blink 1.7s steps(2, jump-none) infinite }
-.led.two { animation-duration: .9s } .led.three { animation-duration: 2.6s }
-.tail { transform-origin: 260px 312px; animation: wag 3.4s ease-in-out infinite }
-.ship { animation: float 6s ease-in-out infinite }
-.packets circle { offset-path: path("M62 470C60 400 90 340 182 292"); animation: fly 2.4s linear infinite; opacity: 0 }
-.packets circle:nth-child(2) { animation-delay: .8s } .packets circle:nth-child(3) { animation-delay: 1.6s }
-@keyframes blink { from { opacity: .25 } to { opacity: 1 } }
-@keyframes wag { 50% { transform: rotate(-14deg) } }
-@keyframes float { 50% { transform: translateY(-10px) } }
-@keyframes fly { 0% { offset-distance: 0; opacity: 0 } 12%, 85% { opacity: 1 } 100% { offset-distance: 100%; opacity: 0 } }
-section:not(.hero) { padding: 64px 0 }
-section > h2 { max-width: 22em; margin-bottom: 26px }
-section > p { max-width: 44em; margin: 20px 0; color: var(--dim) }
-.steps ol { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px }
-.steps li { border-left: 4px solid var(--sun); padding: 4px 0 4px 20px }
-.steps li > code { font-size: 19px; color: var(--text) }
-.steps p { color: var(--dim); margin-top: 8px }
-.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 56px 64px }
-.facts p { color: var(--dim); margin-top: 14px }
-footer { display: flex; flex-wrap: wrap; gap: 8px 32px; justify-content: space-between; color: var(--dim); border-top: 1px solid var(--line); padding: 28px 0 48px; font-size: 16px }
-footer a { margin-right: 18px }
-@media (max-width: 860px) {
-  .hero, .facts, .steps ol { grid-template-columns: 1fr }
-  .hero { min-height: 0; padding-top: 12px }
-  #door { width: min(74%, 330px) }
-  .facts { gap: 44px }
+:disabled { visibility: hidden } /* until the script is here, which then moves nothing */
+html { -webkit-text-size-adjust: 100% }
+.live { scroll-behavior: smooth } /* not sooner: Safari would still be gliding to the #server in a link when the font comes and moves it */
+body { color: var(--ink); background: #b3c3b8; font: 450 17px/1.5 Anybody, system-ui, sans-serif; -webkit-font-smoothing: antialiased }
+h1, h2 { font-weight: 780; font-stretch: 92%; line-height: 1.04; letter-spacing: -.012em; text-wrap: balance }
+h1 { font-size: clamp(30px, min(8.7vw, 2.4vw + 24px), 58px) }
+h2 { font-size: clamp(30px, 1.9vw + 20px, 48px) }
+h3 { font-size: 24px; font-weight: 700; line-height: 1.2 }
+p, li, dd { text-wrap: pretty }
+a { color: inherit; text-underline-offset: 3px; text-decoration-thickness: 1.5px }
+code { font: 500 .92em/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere }
+button { font: inherit; border: 0; cursor: pointer }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; box-shadow: 0 0 0 7px var(--paper) }
+
+/* Everything that isn't the picture is paper with ink on it: no outlines, and corners that follow each other. */
+nav, header > a:first-child, .command, fieldset { color: var(--ink); background: var(--paper) }
+.command, fieldset { border-radius: 18px; padding: 8px }
+header a, button, .button { display: inline-grid; place-items: center; min-height: 44px; padding: 0 16px; font-weight: 600; text-decoration: none; white-space: nowrap; border-radius: 10px }
+button, .button, header > a:last-child { color: var(--paper); background: var(--ink) }
+button:hover, .button:hover, header > a:last-child:hover { background: #25505d }
+
+header { position: fixed; z-index: 9; inset: 16px var(--page) auto; display: flex; gap: 8px; pointer-events: none }
+header > :is(a, nav), nav a { pointer-events: auto; min-height: 52px; border-radius: 14px }
+header > a { padding: 0 min(20px, 4vw); font-size: min(17px, 4.6vw) }
+header > a:first-child { margin-right: auto; font-size: 21px; font-weight: 700 }
+nav { display: flex; padding: 0 4px }
+nav a:hover { text-decoration: underline }
+
+/* About what each place looks like, for as long as its picture isn't there, and for under the bar of Safari on an iPhone. */
+#walk { position: relative; background: linear-gradient(#b39c8b 22%, #8f3c17 25% 57%, #2c4647 60% 76%, #d5c3a3 79% 92%, #5a5558 95%) }
+.stage, #walk picture { position: absolute; inset: 0 }
+canvas, #walk img { position: sticky; top: 0; display: block; width: 100%; height: 100vh; height: 100lvh; object-fit: cover; object-position: var(--x, 67%) var(--y, 50%) }
+#outside, #terrace { --y: 100% }
+html:not(.live) :is(.stage, #door), .live #walk picture { display: none }
+html:not(.live) .try { visibility: hidden }
+#walk > section { position: relative; padding-bottom: 60vh; padding-bottom: 60svh }
+#walk > section:last-child { padding-bottom: 0 }
+#walk > section > div { position: relative; isolation: isolate; min-height: 100vh; min-height: 100svh; padding: 90px var(--page) 48px; display: grid; align-content: center; gap: 22px }
+#walk > section > div > * { max-width: var(--col) }
+#walk { --col: min(34rem, 46vw) }
+#locks { --col: min(28.5rem, 36vw) }
+#walk > :is(#terrace, #doors) > div { align-content: start; padding-top: max(100px, 13vh) } /* under the open sky */
+.lead { font-size: 19px }
+/* These texts come in while you're still on your way out there, so where the browser can, they wait for you. */
+.live :is(#terrace, #doors) { view-timeline: --place }
+.live :is(#terrace, #doors) > div > * { animation: arrive linear both; animation-timeline: --place; animation-range: cover 50vh cover 78vh }
+@keyframes arrive { from { opacity: 0 } }
+/* The places indoors and at night are too bright or too busy for text, so there the side it's on lies in shadow. */
+#home, #locks, #hall, #doors { color: var(--paper) }
+#walk > section > div::before { content: ""; position: absolute; z-index: -1; inset: -25vh 0 var(--low, -25vh);
+  background: linear-gradient(90deg, rgb(var(--shade) / .74) calc(var(--page) + .5 * var(--col)), rgb(var(--shade) / .5) calc(var(--page) + var(--col)), rgb(var(--shade) / 0) calc(var(--page) + var(--reach, 1.7) * var(--col)));
+  mask: linear-gradient(#0000, #000 30vh, #000 calc(100% - 30vh), #0000) }
+#home, #locks { --shade: 66 20 6 }
+#hall { --shade: 5 22 29 }
+#doors { --shade: 24 24 42; --low: 25vh }
+
+#door { position: absolute; border-radius: 6px }
+#outside > div { pointer-events: none } /* the door is behind it */
+#outside > div > * { pointer-events: auto }
+
+.command { display: flex; align-items: center; gap: 12px }
+.command code { flex: 1; padding: 0 0 0 12px; font-size: clamp(13px, 3.8vw, 15px); text-wrap: balance }
+.command span { white-space: nowrap }
+.command > :last-child { align-self: stretch; min-width: 84px }
+
+fieldset { border: 0; min-width: 0; margin-top: 8px; display: grid; grid-template-columns: auto auto auto 1fr; gap: 4px }
+legend, fieldset input { position: absolute; opacity: 0; pointer-events: none }
+label { display: grid; place-items: center; min-height: 44px; padding: 0 12px; font-weight: 600; white-space: nowrap; color: #4b6169; border-radius: 10px; cursor: pointer }
+label:hover { color: var(--ink) }
+input:checked + label { color: var(--ink); background: #12303a14 }
+input:focus-visible + label { outline: 3px solid var(--ink) }
+fieldset > .command, fieldset > p { display: none; grid-column: 1 / -1 }
+fieldset > .command { padding: 0; min-height: 48px }
+fieldset > p { padding: 4px 12px 8px; font-size: 16px }
+#unix:checked ~ div:nth-of-type(1), #windows:checked ~ div:nth-of-type(2), #android:checked ~ div:nth-of-type(3) { display: flex }
+#unix:checked ~ p:nth-of-type(1), #windows:checked ~ p:nth-of-type(2), #android:checked ~ p:nth-of-type(3) { display: block }
+
+#home ol { padding: 0; list-style: none; display: grid; gap: 18px }
+#home li > code:first-child { display: block; font-size: 18px; font-weight: 600; color: var(--lamp) }
+.try { display: grid; justify-items: start; align-content: start; gap: 14px; min-height: 118px } /* with room for what it will say */
+.try span { scroll-margin-bottom: 28px }
+.try button { min-height: 52px; padding: 0 22px; border-radius: 16px; color: var(--ink); background: var(--paper) }
+.try button:hover { background: var(--lamp) }
+
+main > section { padding: 128px var(--page) 112px; display: grid; grid-template-columns: 5fr 7fr; gap: 40px 72px; align-items: start }
+main > section h2 + p { margin-top: 22px }
+
+#install { color: var(--paper); background: var(--teal) }
+#install ul { padding: 0; list-style: none; display: grid; gap: 8px }
+#install li { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 2px 20px; padding: 14px 14px 14px 22px; background: #ffffff12; border-radius: 18px }
+#install b { font-size: 18px; font-weight: 650 }
+#install li > :nth-child(2) { grid-row: 2 }
+#install li > :is(button, .button) { grid-area: 1 / 2 / 3; min-width: 120px; color: var(--ink); background: var(--paper) }
+#install li > :is(button, .button):hover { background: var(--lamp) }
+
+#server { background: #fbe3c0; grid-template-columns: 1fr 1fr; gap: 28px 72px }
+#server h2 { grid-column: 1 / -1; max-width: 21em }
+#server article { display: grid; gap: 14px }
+#server img { width: 100%; height: auto; margin-bottom: 6px }
+
+#not-yet { background: #f3c4a0 }
+#not-yet ul { padding: 0; list-style: none; display: grid; gap: 22px }
+#not-yet li { display: grid; grid-template-columns: 24px 1fr; gap: 18px; align-items: center; font-size: 19px }
+#not-yet li::before { content: ""; height: 40px; border-radius: 3px; background: radial-gradient(circle at 80% 54%, var(--lamp) 2.2px, #0000 2.8px) #2b7580 } /* a door that's still shut */
+
+#privacy { background: #cfe2da }
+#privacy dl { display: grid; gap: 26px }
+#privacy dt { font-size: 20px; font-weight: 700 }
+#privacy dd { margin: 4px 0 0 }
+
+footer { position: relative; color: var(--paper); background: #42525c } /* as the sand is at the picture's lower edge */
+footer img { display: block; width: 100%; height: max(460px, 40vw); object-fit: cover; object-position: 70% 100% }
+footer div { position: absolute; inset: 56px var(--page) auto; display: grid; gap: 10px }
+footer a { margin-right: 20px }
+
+/* On an upright screen the text doesn't stand next to the picture but above or below it, and slides over it. */
+@media (orientation: portrait) {
+  body { background: #55979f }
+  #walk { --x: 50% }
+  #hall { --x: 35% }
+  #terrace { --x: 88%; --shade: 214 231 230 }
+  #walk, #locks { --col: 34rem }
+  #walk > section > div { padding-top: 0 }
+  #walk > :is(#outside, #terrace, #doors) > div { padding-top: 90px }
+  #walk > #outside > div { min-height: calc(100vh + 300px); min-height: calc(100svh + 300px); grid-template-rows: auto 1fr }
+  #walk > :is(#home, #locks, #hall) { padding-top: 50vh; padding-top: 50svh }
+  #walk > :is(#home, #locks, #hall) > div { min-height: 50vh; min-height: 50svh; align-content: start }
+  #walk > section > div::before { inset: -90px 0 -20vh; mask: none; background: linear-gradient(rgb(var(--shade) / 0), rgb(var(--shade) / .82) 130px, rgb(var(--shade) / .82) calc(100% - 28vh), rgb(var(--shade) / 0)) }
+  #walk > :is(#terrace, #doors) > div::before { inset: -10vh 0 auto; height: calc(10vh + 500px); background: linear-gradient(rgb(var(--shade) / 0), rgb(var(--shade) / .7) 12vh, rgb(var(--shade) / .5) calc(100% - 140px), rgb(var(--shade) / 0)) }
+  #walk > #terrace > div::before { opacity: .7 }
 }
-@media (prefers-reduced-motion: reduce) {
-  html { scroll-behavior: auto }
-  *, *::before { animation: none !important; transition: none !important }
-  .packets circle:nth-child(1) { opacity: 1; offset-distance: 30% } .packets circle:nth-child(2) { opacity: 1; offset-distance: 55% } .packets circle:nth-child(3) { opacity: 1; offset-distance: 80% }
+@media (orientation: portrait), (max-width: 760px) {
+  :root { --page: max(18px, 50vw - 340px) }
+  .lead { font-size: clamp(16px, 4.4vw, 17px) }
+  main > section, #server { grid-template-columns: 1fr; padding-block: 104px 72px }
+  footer div { position: static; padding: 64px var(--page) 24px }
 }
+@media (orientation: landscape) and (max-height: 520px) { /* a phone on its side, where the text covers more of the picture */
+  #walk { --col: 50vw }
+  #locks { --col: 42vw }
+  #outside { --shade: 222 204 184; --reach: 1.15 }
+  #terrace { --shade: 238 236 220 }
+  #doors { --low: -25vh }
+  footer img { height: max(100vh, 40vw) }
+  footer div { top: 88px }
+}
+@media (max-width: 760px) {
+  header { position: absolute }
+  nav { display: none }
+  .command { flex-wrap: wrap }
+  .command code { flex-basis: 100%; padding: 6px 12px 0 }
+  .command > :last-child { flex: 1; min-height: 48px }
+  label { padding: 0 min(10px, 2vw); font-size: min(16px, 4.6vw) }
+}
+@media (max-width: 560px) {
+  #install li { grid-template-columns: 1fr; padding: 16px }
+  #install li > :is(button, .button) { grid-area: auto; margin-top: 10px }
+}
+@media (forced-colors: active) { button, .button, input:checked + label { border: 1px solid } } /* where the system has taken their colours away */
