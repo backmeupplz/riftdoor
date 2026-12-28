@@ -18,7 +18,7 @@ extern "C" {
  *
  *   {"do": "sign_in", "new": true, "email": "...", "password": "...", "name": "What to call this phone"}
  *       Makes an account; without "new" it adds this phone to one. "server" is one's own server's address, if any, and
- *       "code" the two-factor code. The answer is the phone's name as others will see it, except that a second phone
+ *       "code" the two-factor code, or for a new account the one from the mail. The answer is the phone's name as others will see it, except that a second phone
  *       of the same name gets a number, which "status" has once the tunnel is up. Takes 64 MB for a moment, which an
  *       extension on iOS doesn't have: call it from the app.
  *   {"do": "status"}
@@ -38,6 +38,8 @@ extern "C" {
  * and the answer {"ok": ...}, or {"error": "for people", "code": "need_code"}, with "code" one of
  *
  *   need_code    ask for the two-factor code and call again with it
+ *   confirm      a new account's address got a mail with a code: ask for that and call again with it. The same answer
+ *                to a code means it was wrong or is too old, and a call without one sends another mail
  *   denied       wrong email, password or code
  *   signed_out   this phone isn't signed in, or was removed from the account
  *   other

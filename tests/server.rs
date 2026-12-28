@@ -32,7 +32,8 @@ async fn start_with(open_signup: bool) -> Srv {
 async fn start_in(dir: PathBuf, open_signup: bool) -> Srv {
     let local = "127.0.0.1:0".parse().unwrap();
     let db = dir.join("server.db").to_str().unwrap().into();
-    let s = server::start(server::Config { db, http: local, udp: local, public_udp: None, open_signup, trust_proxy: false }).await.unwrap();
+    let s =
+        server::start(server::Config { db, http: local, udp: local, public_udp: None, open_signup, trust_proxy: false, mail: None }).await.unwrap();
     Srv { url: format!("http://{}", s.http), dir }
 }
 
@@ -41,7 +42,7 @@ async fn start() -> Srv {
 }
 
 fn signup(email: &str, auth: u8) -> Msg {
-    Msg::Signup { email: email.into(), auth: vec![auth; 32], sealed: vec![0; 60] }
+    Msg::Signup { email: email.into(), auth: vec![auth; 32], sealed: vec![0; 60], code: None }
 }
 
 fn login(email: &str, auth: u8) -> Msg {

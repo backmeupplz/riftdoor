@@ -17,7 +17,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
 use crate::Result;
-use crate::crypto::{self, derive, normal_email, random, sha256, totp_step};
+use crate::crypto::{self, Key, derive, mail_code, normal_email, random, sha256, totp_step};
+use crate::mail::{self, Mail};
 use crate::proto::{self, Code, Frame, Msg};
 
 const SCHEMA: &str = "
@@ -34,7 +35,18 @@ CREATE TABLE IF NOT EXISTS devices (
   slot INTEGER, record BLOB, created INTEGER NOT NULL DEFAULT 0, new_key BLOB, UNIQUE (account, slot)
 ) STRICT;
 CREATE TABLE IF NOT EXISTS claimed (yes INTEGER PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS passkeys (
+  id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE, auth BLOB NOT NULL UNIQUE,
+  sealed BLOB NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS passkeys_account ON passkeys (account);
+-- They have the old password's key to the vault, and whoever knew that password may have added one. A trigger, so that it
+-- happens under a version that doesn't know passkeys too.
+CREATE TRIGGER IF NOT EXISTS a_new_password_ends_passkeys AFTER UPDATE OF auth ON accounts
+  BEGIN DELETE FROM passkeys WHERE account = NEW.id; END;
 ";
+/// Where a browser turns a passkey into a code for the command line.
+const PASSKEY_PAGE: &str = include_str!("passkey.html");
 /// Frames waiting for a slow device; past this, relayed packets are dropped, as any full link does.
 const QUEUE: usize = 512;
 /// The bytes all of those may take, for one account and for everyone.
@@ -63,6 +75,8 @@ pub struct Config {
     pub open_signup: bool,
     /// Take the client's address from X-Forwarded-For.
     pub trust_proxy: bool,
+    /// Has new accounts confirm their email address.
+    pub mail: Option<Mail>,
 }
 
 /// A frame waiting to be written, with its share of the bytes that may.
@@ -91,6 +105,8 @@ struct Server {
     networks: Mutex<HashMap<String, usize>>,
     room: Arc<Semaphore>,
     serial: AtomicU64,
+    /// Makes the codes in confirmation mails.
+    secret: Key,
     config: Config,
     udp_port: u16,
 }
@@ -150,6 +166,7 @@ pub async fn start(config: Config) -> Result<Running> {
         networks: Mutex::default(),
         room: Arc::new(Semaphore::new(ALL_BYTES)),
         serial: AtomicU64::new(1),
+        secret: random(),
         udp_port: config.public_udp.unwrap_or(udp_addr.port()),
         config,
     });
@@ -211,14 +228,26 @@ impl Server {
         let path = head.split(' ').nth(1).unwrap_or("");
         let upgrade = proto::header(&head, "upgrade").is_some_and(|u| u.eq_ignore_ascii_case("riftdoor"));
         if path != "/link" || !upgrade {
-            let (status, body) = match path {
-                "/health" => ("200 OK", "ok\n"),
-                "/" => ("200 OK", "This is a Riftdoor server. Connect a device: https://riftdoor.com\n"),
-                _ => ("404 Not Found", "not found\n"),
+            let text = "text/plain".to_string();
+            let (status, kind, body) = match path {
+                "/health" => ("200 OK", text, "ok\n".into()),
+                "/" => ("200 OK", text, "This is a Riftdoor server. Connect a device: https://riftdoor.com\n".into()),
+                "/passkey" => {
+                    let nonce = proto::hex::encode(&random::<16>());
+                    let kind = format!(
+                        "text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'nonce-{nonce}'; \
+                         style-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+                         Cross-Origin-Opener-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store"
+                    );
+                    ("200 OK", kind, PASSKEY_PAGE.replace("NONCE", &nonce))
+                }
+                _ => ("404 Not Found", text, "not found\n".into()),
             };
             let len = body.len();
-            let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
-            timeout(WRITE, w.write_all((head + body).as_bytes())).await??;
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+            );
+            timeout(WRITE, w.write_all((head + &body).as_bytes())).await??;
             return Ok(w.shutdown().await?);
         }
         let forwarded = || proto::header(&head, "x-forwarded-for")?.rsplit(',').next()?.trim().parse().ok();
@@ -246,8 +275,9 @@ impl Server {
                     Ok((account, id)) => return Ok(Some((account, id, watch))),
                     Err(e) => Err(e),
                 },
-                Msg::Signup { email, auth, sealed } => self.signup(&email, &auth, &sealed, from),
+                Msg::Signup { email, auth, sealed, code } => self.signup(&email, &auth, &sealed, code.as_deref(), from).await,
                 Msg::Login { email, auth, code } => self.login(&email, &auth, code.as_deref(), from),
+                Msg::LoginPasskey { passkey } => self.login_passkey(&passkey, from),
                 _ => Err(Refused(Code::Other, "sign in first")),
             };
             write(w, &Frame::Msg(reply.unwrap_or_else(Msg::from))).await?;
@@ -427,6 +457,28 @@ impl Server {
                 let totp = on.then(|| crypto::seal(&totp_key(&auth), b"", &secret));
                 db.execute("UPDATE accounts SET totp = ?, totp_step = ? WHERE id = ?", params![totp, step as i64, account])?;
             }
+            Msg::Passkey { auth, code, passkey, sealed } => {
+                let on = !passkey.is_empty();
+                if on {
+                    check_secrets(&passkey, &sealed)?;
+                }
+                let db = lock(&self.db); // for all of it: with another password by then, what this seals would open nothing
+                self.check_again(&db, account, id, &auth, code.as_deref())?;
+                if !on {
+                    db.execute("DELETE FROM passkeys WHERE account = ?", [account])?;
+                } else if db.execute(
+                    "INSERT INTO passkeys (account, auth, sealed) SELECT ?1, ?2, ?3
+                     WHERE (SELECT COUNT(*) FROM passkeys WHERE account = ?1) < ?4 ON CONFLICT DO NOTHING",
+                    params![account, sha256(&[&passkey]), sealed, proto::MAX_PASSKEYS],
+                )? == 0
+                {
+                    return Err(Refused(Code::Other, "a known passkey, or one too many: `riftdoor passkey off` removes them all"));
+                }
+            }
+            Msg::Passkeys { .. } => {
+                let count = lock(&self.db).query_row("SELECT COUNT(*) FROM passkeys WHERE account = ?", [account], |r| r.get(0))?;
+                return Ok(Msg::Passkeys { count });
+            }
             Msg::DeleteAccount { auth, code } => {
                 self.check_again(&lock(&self.db), account, id, &auth, code.as_deref())?;
                 lock(&self.db).execute("DELETE FROM accounts WHERE id = ?", [account])?;
@@ -516,25 +568,30 @@ impl Server {
         Ok((account, id))
     }
 
-    fn signup(&self, email: &str, auth: &[u8], sealed: &[u8], from: IpAddr) -> Result<Msg, Refused> {
-        self.limit(format!("signup {}", network(from, 3)), 10)?;
+    async fn signup(&self, email: &str, auth: &[u8], sealed: &[u8], code: Option<&str>, from: IpAddr) -> Result<Msg, Refused> {
+        self.limit(format!("signup {}", network(from, 3)), 20)?; // two for each, if there is mail
         check_secrets(auth, sealed)?;
         let email = normal_email(email);
-        let valid =
-            email.len() <= 254 && !email.contains(char::is_whitespace) && email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
-        if !valid {
+        if !mail::valid(&email) {
             return Err(Refused(Code::Other, "that isn't an email address"));
         }
+        let closed = |db: &Connection| -> Result<(), Refused> {
+            let claimed = "SELECT EXISTS (SELECT 1 FROM accounts) OR EXISTS (SELECT 1 FROM claimed)";
+            if !self.config.open_signup && db.query_row(claimed, [], |r| r.get(0))? {
+                return Err(Refused(Code::Other, "this server isn't taking new accounts"));
+            }
+            Ok(())
+        };
+        closed(&lock(&self.db))?;
+        // First of all, so that only whoever reads its mail learns whether an address has an account.
+        self.confirm(&email, auth, code, from).await?;
         let salt = random::<16>();
         // Random, and so never the same as a deleted account's.
         let account = (u64::from_be_bytes(random()) >> 1) as i64;
         let mut db = lock(&self.db);
         {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let claimed = "SELECT EXISTS (SELECT 1 FROM accounts) OR EXISTS (SELECT 1 FROM claimed)";
-            if !self.config.open_signup && tx.query_row(claimed, [], |r| r.get(0))? {
-                return Err(Refused(Code::Other, "this server isn't taking new accounts"));
-            }
+            closed(&tx)?;
             let n = tx.execute(
                 "INSERT INTO accounts (id, email, salt, auth, sealed) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
                 params![account, email, salt, sha256(&[&salt, auth]), sealed],
@@ -545,7 +602,56 @@ impl Server {
             tx.execute("INSERT OR IGNORE INTO claimed VALUES (1)", [])?;
             tx.commit()?;
         }
-        self.add_device(&db, account, sealed)
+        self.add_device(&db, account, sealed, vec![])
+    }
+
+    /// That whoever signs up reads the address's mail, if this server sends any. It's asked once, before there is an
+    /// account, and opens nothing later: a password stays impossible to reset.
+    async fn confirm(&self, email: &str, auth: &[u8], code: Option<&str>, from: IpAddr) -> Result<(), Refused> {
+        let Some(mail) = &self.config.mail else { return Ok(()) };
+        let step = now() / 900;
+        if let Some(code) = code {
+            let code = code.trim().to_lowercase();
+            let right = [step, step - 1].iter().any(|&s| same(mail_code(&self.secret, email, auth, s).as_bytes(), code.as_bytes()));
+            return if right {
+                Ok(())
+            } else {
+                Err(Refused(Code::Confirm, "that code is wrong, or older than 15 minutes: run signup again for a new one"))
+            };
+        }
+        self.limit(format!("mail {email}"), 5)?;
+        // Whatever happens, not a flood in our name, nor one network using up everyone's share of that.
+        let range = match from.to_canonical() {
+            IpAddr::V4(v4) => format!("{:?}", &v4.octets()[..3]),
+            v6 => network(v6, 3),
+        };
+        self.limit(format!("mail from {range}"), 50)?;
+        self.limit("mail".into(), 1000).inspect_err(|_| eprintln!("confirmation mail: 1000 this hour, so no more until the next"))?;
+        // SQLite writes the date, but has no names for months.
+        let date = "SELECT strftime('%d ', 'now') || substr('JanFebMarAprMayJunJulAugSepOctNovDec', 3 * strftime('%m', 'now') - 2, 3) \
+                    || strftime(' %Y %H:%M:%S +0000', 'now')";
+        let date: String = lock(&self.db).query_row(date, [], |r| r.get(0))?;
+        if let Err(e) = mail.send(email, &date, &mail_code(&self.secret, email, auth, step)).await {
+            eprintln!("confirmation mail: {e}");
+            return Err(Refused(Code::Other, "the confirmation mail couldn't be sent: check the address, or try again later"));
+        }
+        Err(Refused(
+            Code::Confirm,
+            "we mailed a code to that address, to confirm that it's yours. If this version of Riftdoor doesn't ask for it, update it and sign up again",
+        ))
+    }
+
+    /// A passkey's secret can't be guessed, and needs the owner's finger, face or PIN, so there is no code to ask for.
+    fn login_passkey(&self, passkey: &[u8], from: IpAddr) -> Result<Msg, Refused> {
+        self.limit(format!("login {}", network(from, 4)), 30)?;
+        let db = lock(&self.db); // for both, as in `login`
+        let sql = "SELECT account, accounts.sealed, passkeys.sealed FROM passkeys JOIN accounts ON accounts.id = account WHERE passkeys.auth = ?";
+        let row: Option<(i64, Vec<u8>, Vec<u8>)> = db.query_row(sql, [sha256(&[passkey])], |r| r.try_into()).optional()?;
+        let (account, sealed, key) = row.ok_or(Refused(
+            Code::Denied,
+            "no account here has that passkey. A new password ends the passkeys from before it, so try a newer one, or the password",
+        ))?;
+        self.add_device(&db, account, &sealed, key)
     }
 
     fn login(&self, email: &str, auth: &[u8], code: Option<&str>, from: IpAddr) -> Result<Msg, Refused> {
@@ -554,10 +660,10 @@ impl Server {
         // One lock for both, so that a password or network key that changes meanwhile finds the device there, or not at all.
         let db = lock(&self.db);
         let a = self.check(&db, "email", &normal_email(email), auth, code)?;
-        self.add_device(&db, a.id, &a.sealed)
+        self.add_device(&db, a.id, &a.sealed, vec![])
     }
 
-    fn add_device(&self, db: &Connection, account: i64, sealed: &[u8]) -> Result<Msg, Refused> {
+    fn add_device(&self, db: &Connection, account: i64, sealed: &[u8], passkey: Vec<u8>) -> Result<Msg, Refused> {
         let (token, id) = (random::<32>(), u64::from_be_bytes(random()));
         let n = db.execute(
             "INSERT INTO devices (id, account, token, created) SELECT ?1, ?2, ?3, ?4 WHERE (SELECT count(*) FROM devices WHERE account = ?2) < ?5",
@@ -566,7 +672,7 @@ impl Server {
         if n == 0 {
             return Err(Refused(Code::Other, "this account has 1000 devices, so remove one first"));
         }
-        Ok(Msg::Session { token: token.to_vec(), id, sealed: sealed.to_vec() })
+        Ok(Msg::Session { token: token.to_vec(), id, sealed: sealed.to_vec(), passkey })
     }
 
     /// `check` for a device that is signed in. Wrong tries count for it alone, so a stolen one can't use up those of the
@@ -586,8 +692,9 @@ impl Server {
         let sql = format!("SELECT id, salt, auth, sealed, totp, totp_step FROM accounts WHERE {column} = ?");
         let row: Option<Row> = db.prepare_cached(&sql)?.query_row([value], |r| r.try_into()).optional()?;
         let (id, salt, hash, sealed, sealed_totp, last) = row.unwrap_or((0, vec![0; 16], vec![0; 32], vec![], None, 0));
-        #[allow(deprecated)] // ring's constant-time comparison has no other home yet
-        ring::constant_time::verify_slices_are_equal(&sha256(&[&salt, auth]), &hash).map_err(|_| DENIED)?;
+        if !same(&sha256(&[&salt, auth]), &hash) {
+            return Err(DENIED);
+        }
         // Sealed with what only the password gives, so a copy of the database doesn't have the second factor either.
         let open = |t: &Vec<u8>| crypto::open(&totp_key(auth), b"", t).ok_or(Refused(Code::Other, "the two-factor key is damaged"));
         let totp = sealed_totp.as_ref().map(open).transpose()?;
@@ -638,8 +745,13 @@ fn network(ip: IpAddr, words: usize) -> String {
     }
 }
 
+#[allow(deprecated)] // ring's constant-time comparison has no other home yet
+fn same(a: &[u8], b: &[u8]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
 fn check_secrets(auth: &[u8], sealed: &[u8]) -> Result<(), Refused> {
-    if auth.len() == 32 && sealed.len() <= 256 { Ok(()) } else { Err(Refused(Code::Other, "bad request")) }
+    if auth.len() == 32 && sealed.len() <= 512 { Ok(()) } else { Err(Refused(Code::Other, "bad request")) }
 }
 
 /// One of a network's connections, for as long as it lasts.

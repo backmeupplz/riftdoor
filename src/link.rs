@@ -88,7 +88,7 @@ async fn open(tls: bool, host: &str, addr: SocketAddr) -> Result<Link> {
     tcp.set_nodelay(true)?;
     let (mut r, mut w): (Box<dyn AsyncRead + Send + Unpin>, Box<dyn AsyncWrite + Send + Unpin>) = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
-        let tls = tokio_rustls::TlsConnector::from(crate::crypto::tls_config()).connect(name, tcp).await.map_err(|e| {
+        let tls = tokio_rustls::TlsConnector::from(crate::crypto::tls_config(true)).connect(name, tcp).await.map_err(|e| {
             let old = "its HTTPS has no post-quantum key exchange (X25519MLKEM768), which Riftdoor requires: update its proxy or OpenSSL";
             if e.to_string().contains("HandshakeFailure") { old.into() } else { e.to_string() }
         })?;

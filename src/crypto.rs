@@ -8,6 +8,8 @@ use rustls::crypto::{ActiveKeyExchange, CryptoProvider, SharedSecret, SupportedK
 use rustls::{NamedGroup, PeerMisbehaved, ProtocolVersion};
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::proto::hex;
+
 pub type Key = [u8; 32];
 const SALT: usize = 24;
 const KEM_PK: usize = 1184;
@@ -60,7 +62,8 @@ fn message_key(key: &Key, salt: &[u8]) -> aead::LessSafeKey {
     aead::LessSafeKey::new(aead::UnboundKey::new(&aead::CHACHA20_POLY1305, &k).expect("32-byte key"))
 }
 
-/// What a password becomes: `auth` proves it to the server, `wrap` seals the network key and never leaves the device.
+/// What a password becomes: `auth` proves it to the server, `wrap` seals the vault, and leaves the device only
+/// sealed to a passkey.
 /// Knowing one says nothing about the other.
 pub struct PasswordKeys {
     pub auth: Key,
@@ -171,6 +174,43 @@ fn mark(network: &[u8]) -> [u8; MARK] {
     sha256(&[b"riftdoor network key", network])[..MARK].try_into().expect("16 bytes")
 }
 
+/// The same two keys from the secret a passkey gives the server's page, which no one can guess, so it needs no Argon2.
+pub fn passkey_keys(secret: &Key) -> PasswordKeys {
+    PasswordKeys { auth: derive(secret, b"", &[b"riftdoor passkey auth"]), wrap: derive(secret, b"", &[b"riftdoor passkey wrap"]) }
+}
+
+/// Opens the code the passkey page shows: X25519 with the key in the page's link, then AES-256-GCM, both of which
+/// browsers have. The other half of the link's key stays in this process, so the link and the code together open nothing.
+pub fn open_page_code(key: &StaticSecret, code: &str) -> Option<Key> {
+    let code = hex::decode(code.trim())?;
+    let (theirs, body) = code.split_first_chunk::<32>()?;
+    let shared = key.diffie_hellman(&PublicKey::from(*theirs));
+    let k = derive(shared.as_bytes(), &[&theirs[..], PublicKey::from(key).as_bytes()].concat(), &[b"riftdoor page"]);
+    let k = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &k).ok()?);
+    let mut body = body.to_vec();
+    (&*k.open_in_place(aead::Nonce::assume_unique_for_key([0; 12]), aead::Aad::empty(), &mut body).ok()?).try_into().ok()
+}
+
+/// The code a server mails to confirm an address: made from the signup itself, so there is nothing to keep, and good
+/// for that password and quarter of an hour only.
+pub fn mail_code(server: &Key, email: &str, auth: &[u8], step: u64) -> String {
+    hex::encode(&derive(server, b"", &[b"riftdoor mail", &step.to_be_bytes(), auth, email.as_bytes()])[..6])
+}
+
+pub const BASE32: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+pub const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base32 for authenticator keys (whose 20 bytes need no padding), or padded base64 for mail servers.
+pub fn base(alphabet: &[u8], b: &[u8]) -> String {
+    let bits: Vec<u8> = b.iter().flat_map(|b| (0..8).rev().map(move |i| b >> i & 1)).collect();
+    let digit = |c: &[u8]| alphabet[(0..alphabet.len().ilog2() as usize).fold(0, |n, i| n * 2 + *c.get(i).unwrap_or(&0) as usize)] as char;
+    let mut out: String = bits.chunks(alphabet.len().ilog2() as usize).map(digit).collect();
+    while alphabet.len() == 64 && !out.len().is_multiple_of(4) {
+        out.push('=');
+    }
+    out
+}
+
 pub fn normal_email(email: &str) -> String {
     email.trim().to_lowercase()
 }
@@ -221,18 +261,25 @@ pub fn pair_key(network: &Key, ours: &StaticSecret, theirs: &PublicKey) -> Optio
     shared.was_contributory().then(key)
 }
 
-/// rustls that speaks X25519MLKEM768 and nothing else: a server without it is refused, not quietly downgraded to.
-pub fn tls_config() -> Arc<rustls::ClientConfig> {
+/// rustls that speaks X25519MLKEM768 and nothing else: a server without it is refused, not quietly downgraded to. Mail
+/// servers rarely have it yet, so for them it is only preferred.
+pub fn tls_config(only_hybrid: bool) -> Arc<rustls::ClientConfig> {
+    const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     #[allow(deprecated)] // deprecated for having no post-quantum key exchange, which is added here
     let mut provider: CryptoProvider = rustls::crypto::ring::default_provider();
-    provider.kx_groups = vec![&X25519MlKem768];
+    if only_hybrid {
+        provider.kx_groups.clear();
+    }
+    provider.kx_groups.insert(0, &X25519MlKem768);
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("ring has TLS 1.3 suites")
+        .with_protocol_versions(if only_hybrid { TLS13 } else { rustls::ALL_VERSIONS })
+        .expect("ring has suites for both versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if only_hybrid {
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
     Arc::new(config)
 }
 
@@ -378,6 +425,35 @@ mod tests {
     fn a_vault_from_0_1_0_opens() {
         let (wrap, network) = (random(), random::<32>());
         assert_eq!(Vault::open(&wrap, &seal(&wrap, b"network", &network)).unwrap().network, network);
+    }
+
+    #[test]
+    fn page_codes_open_only_with_their_link() {
+        // Made with WebCrypto, for the secret 32 × 09.
+        let key = StaticSecret::from(std::array::from_fn(|i| i as u8));
+        let code = "8a194e3635a8c52f86135257a4b800cb7c61be15829cce947469650f54b7e30ec69dc04ad072b667007bbf6dd9f23d52998d5ab0cdf20990724148923a31591e0f365a30a2740c884f22913a4a54e40b";
+        assert_eq!(open_page_code(&key, &format!(" {code}\n")), Some([9; 32]));
+        assert_eq!(open_page_code(&StaticSecret::from(random::<32>()), code), None);
+        assert_eq!(open_page_code(&key, &code[2..]), None);
+        assert_eq!(open_page_code(&key, "0707"), None);
+        let k = passkey_keys(&[9; 32]);
+        assert_ne!(k.auth, k.wrap);
+    }
+
+    #[test]
+    fn mail_codes_are_for_one_signup() {
+        let (server, code) = ([1; 32], mail_code(&[1; 32], "me@example.com", &[2; 32], 5));
+        assert_eq!(code.len(), 12);
+        assert_ne!(code, mail_code(&server, "you@example.com", &[2; 32], 5));
+        assert_ne!(code, mail_code(&server, "me@example.com", &[3; 32], 5));
+        assert_ne!(code, mail_code(&server, "me@example.com", &[2; 32], 6));
+        assert_ne!(code, mail_code(&[4; 32], "me@example.com", &[2; 32], 5));
+    }
+
+    #[test]
+    fn base32_and_base64() {
+        assert_eq!(base(BASE32, b"12345678901234567890"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        assert_eq!(["f", "fo", "foo", "foob"].map(|s| base(BASE64, s.as_bytes())), ["Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
     }
 
     #[test]

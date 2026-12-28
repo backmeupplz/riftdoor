@@ -4,13 +4,16 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::crypto::Vault;
+use crate::crypto::{PasswordKeys, Vault};
 use crate::link::{Link, connect, parse_server};
 use crate::proto::{Code, Msg};
 use crate::state::{self, State, Status};
 use crate::{Result, crypto, node};
 
-const CLOUD: &str = "https://cloud.riftdoor.com";
+pub const CLOUD: &str = "https://cloud.riftdoor.com";
+
+/// It has no word for what was asked.
+pub const OLD_SERVER: &str = "the server runs an older Riftdoor, so update it first";
 
 /// The server's no, and why.
 #[derive(Debug)]
@@ -51,6 +54,7 @@ pub struct SignIn {
     pub password: String,
     /// What to call this device.
     pub name: String,
+    /// For two factors, or from the mail that confirms a new account's address (`Code::Confirm`).
     pub code: Option<String>,
 }
 
@@ -87,21 +91,67 @@ pub async fn sign_in(dir: &Path, how: &SignIn) -> Result<String> {
     let (vault, mut servers) = (Vault::default(), Vec::new());
     let mut link = connect(server, &mut servers).await?;
     link.send(if how.new {
-        Msg::Signup { email: email.clone(), auth: keys.auth.into(), sealed: vault.seal(&keys.wrap) }
+        Msg::Signup { email: email.clone(), auth: keys.auth.into(), sealed: vault.seal(&keys.wrap), code }
     } else {
         Msg::Login { email: email.clone(), auth: keys.auth.into(), code }
     })
     .await?;
-    let Msg::Session { token, id, sealed } = fine(link.next().await?)? else {
+    let Msg::Session { token, id, sealed, .. } = fine(link.next().await?)? else {
         return Err("the server gave an answer this version doesn't know".into());
     };
     // A new network has the key made here. The server could send back an older one that the same password opens.
     let vault = if how.new { Some(vault) } else { Vault::open(&keys.wrap, &sealed) };
     let vault = vault.ok_or("the server sent a network key your password doesn't open")?;
-    let name = node::clean_name(&how.name);
+    join(dir, servers, node::new_state(server.into(), email, id, token, &vault, node::clean_name(&how.name)))
+}
+
+fn join(dir: &Path, servers: Vec<std::net::SocketAddr>, s: State) -> Result<String> {
     state::remember(dir, &state::Memory { servers, ..Default::default() })?;
-    state::save(dir, &node::new_state(server.into(), email, id, token, &vault, name.clone()))?;
-    Ok(name)
+    state::save(dir, &s)?;
+    Ok(s.name)
+}
+
+/// The same with a passkey's keys, which stand in for the email address as well as the password.
+pub async fn sign_in_with_passkey(dir: &Path, server: &str, keys: &PasswordKeys, name: &str) -> Result<String> {
+    check(dir, Some(server))?;
+    let mut servers = Vec::new();
+    let mut link = connect(server, &mut servers).await?;
+    link.send(Msg::LoginPasskey { passkey: keys.auth.into() }).await?;
+    let Msg::Session { token, id, sealed, passkey } = fine(link.next().await?)? else {
+        return Err("the server gave an answer this version doesn't know".into());
+    };
+    let open = || {
+        let plain = crypto::open(&keys.wrap, b"passkey", &passkey)?;
+        let (wrap, email) = plain.split_first_chunk()?;
+        Some((Vault::open(wrap, &sealed)?, String::from_utf8(email.into()).ok()?))
+    };
+    let (vault, email) = open().ok_or("the server sent a network key your passkey doesn't open")?;
+    join(dir, servers, node::new_state(server.into(), email, id, token, &vault, node::clean_name(name)))
+}
+
+/// Has a passkey stand in for the password from now on, until that changes.
+pub async fn add_passkey(dir: &Path, password: &str, code: Option<String>, passkey: &PasswordKeys) -> Result<()> {
+    let s = state::load(dir)?;
+    let keys = keys(&s, password)?;
+    // Not the network key, which would be an old one after the next removal, but what opens the vault that has it.
+    let sealed = crypto::seal(&passkey.wrap, b"passkey", &[&keys.wrap[..], s.email.as_bytes()].concat());
+    ask(dir, &s, Msg::Passkey { auth: keys.auth.into(), code, passkey: passkey.auth.into(), sealed }).await.map(drop)
+}
+
+pub async fn remove_passkeys(dir: &Path, password: &str, code: Option<String>) -> Result<()> {
+    let s = state::load(dir)?;
+    let auth = keys(&s, password)?.auth.into();
+    ask(dir, &s, Msg::Passkey { auth, code, passkey: vec![], sealed: vec![] }).await.map(drop)
+}
+
+/// How many the account has.
+pub async fn passkeys(dir: &Path) -> Result<u32> {
+    match ask(dir, &state::load(dir)?, Msg::Passkeys { count: 0 }).await {
+        Ok(Msg::Passkeys { count }) => Ok(count),
+        Err(e) if e.to_string() == "unknown request" => Err(OLD_SERVER.into()),
+        Err(e) => Err(e),
+        Ok(_) => Err("the server gave an answer this version doesn't know".into()),
+    }
 }
 
 /// A connection as this device, beside the running one, and what the server says first: every other device.
@@ -116,10 +166,10 @@ async fn hello(dir: &Path, s: &State) -> Result<(Link, Vec<Msg>)> {
 }
 
 /// One request to the server.
-pub async fn ask(dir: &Path, s: &State, m: Msg) -> Result<()> {
+pub async fn ask(dir: &Path, s: &State, m: Msg) -> Result<Msg> {
     let (mut link, _) = hello(dir, s).await?;
     link.send(m).await?;
-    fine(link.next().await?).map(drop)
+    fine(link.next().await?)
 }
 
 /// What the network key changes with.
@@ -149,7 +199,7 @@ pub async fn change_key(dir: &Path, password: &str, what: Change<'_>, code: Opti
     let was = match fine(link.next().await?) {
         Ok(Msg::Vault { sealed }) => sealed,
         Ok(_) => return Err("the server gave an answer this version doesn't know".into()),
-        Err(e) if e.to_string() == "unknown request" => return Err("the server runs an older Riftdoor, so update it first".into()),
+        Err(e) if e.to_string() == "unknown request" => return Err(OLD_SERVER.into()),
         Err(e) => return Err(e),
     };
     let vault = Vault::open(&old.wrap, &was).ok_or("the server sent a network key your password doesn't open")?;
@@ -219,7 +269,7 @@ pub async fn delete(dir: &Path, password: &str, code: Option<String>) -> Result<
 }
 
 /// The keys that a password makes for the server this device is on.
-pub fn keys(s: &State, password: &str) -> Result<crypto::PasswordKeys> {
+pub fn keys(s: &State, password: &str) -> Result<PasswordKeys> {
     Ok(crypto::password_keys(&parse_server(&s.server)?.1, &s.email, password))
 }
 

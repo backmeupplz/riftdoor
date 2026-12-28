@@ -11,6 +11,8 @@ pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_STRANGER: usize = 8 * 1024;
 /// A `Msg::Rekey`, which has a record and a key for each device: enough for as many as an account may have.
 pub const MAX_REKEY: usize = 4 * 1024 * 1024;
+/// In one account.
+pub const MAX_PASSKEYS: u32 = 20;
 /// The UDP question a device asks to learn its public address, and the answer.
 pub const WHOAMI: u8 = 0xD0;
 pub const YOUARE: u8 = 0xD1;
@@ -36,12 +38,19 @@ pub enum Msg {
         auth: Vec<u8>,
         #[serde(with = "hex")]
         sealed: Vec<u8>,
+        /// From the confirmation mail, on a server that sends one.
+        code: Option<String>,
     },
     Login {
         email: String,
         #[serde(with = "hex")]
         auth: Vec<u8>,
         code: Option<String>,
+    },
+    /// The answer's `Session` also has the key that opens the vault, sealed to the passkey.
+    LoginPasskey {
+        #[serde(with = "hex")]
+        passkey: Vec<u8>,
     },
     /// `watch`: a command, not the device itself, so nobody sees it come online.
     Hello {
@@ -84,6 +93,21 @@ pub enum Msg {
         secret: Vec<u8>,
         code: String,
     },
+    /// Adds a passkey (what it proves itself with, and the vault's key and the email address sealed to it), or removes them
+    /// all (no `passkey`).
+    Passkey {
+        #[serde(with = "hex")]
+        auth: Vec<u8>,
+        code: Option<String>,
+        #[serde(with = "hex")]
+        passkey: Vec<u8>,
+        #[serde(with = "hex")]
+        sealed: Vec<u8>,
+    },
+    /// How many passkeys the account has: the question, whatever its count, and the answer.
+    Passkeys {
+        count: u32,
+    },
     DeleteAccount {
         #[serde(with = "hex")]
         auth: Vec<u8>,
@@ -96,6 +120,9 @@ pub enum Msg {
         id: u64,
         #[serde(with = "hex")]
         sealed: Vec<u8>,
+        /// What `Msg::Passkey` left, for whoever signs in with one.
+        #[serde(with = "hex", default)]
+        passkey: Vec<u8>,
     },
     Vault {
         #[serde(with = "hex")]
@@ -137,6 +164,8 @@ pub enum Code {
     /// Wrong email, password or two-factor code.
     Denied,
     NeedCode,
+    /// Signing up takes the code from the confirmation mail, and this one had none or a wrong one.
+    Confirm,
     /// The token is unknown: the device was removed.
     SignedOut,
     SlotTaken,

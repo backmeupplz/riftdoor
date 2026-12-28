@@ -1,10 +1,11 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use riftdoor::account::{self, Change, SignIn, ask, change, keys, need_code, read_status};
-use riftdoor::proto::Msg;
+use riftdoor::account::{self, Change, SignIn, ask, change, keys, need_code, read_status, refusal};
+use riftdoor::proto::{Code, MAX_PASSKEYS, Msg, hex};
 use riftdoor::state;
-use riftdoor::{Result, crypto, node, server, tun};
+use riftdoor::{Result, crypto, mail, node, server, tun};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 const SUDO: &str = if cfg!(windows) { "" } else { "sudo " };
 const HELP: &str = "\
@@ -12,6 +13,7 @@ riftdoor: a private network for all your devices
 
   riftdoor signup [EMAIL]       make an account and add this device
   riftdoor login [EMAIL]        add this device to your account
+  riftdoor login --passkey      the same with a passkey, from any browser
       --server URL              your own server instead of cloud.riftdoor.com
       --name NAME               what to call this device
   riftdoor install              run in the background, now and at every start
@@ -28,6 +30,8 @@ riftdoor: a private network for all your devices
 
   riftdoor password             change the password
   riftdoor 2fa on|off           ask for an authenticator code at login
+  riftdoor passkey on           add a passkey to log in with
+  riftdoor passkey off          remove all passkeys (`riftdoor passkey` counts them)
   riftdoor delete-account       delete the account and its devices
 
   riftdoor serve                run a server (settings: https://riftdoor.com/#server)
@@ -73,6 +77,13 @@ async fn run(mut args: Vec<String>) -> Result<()> {
     let force = args.len() < all;
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words[..] {
+        ["login", "--passkey"] => {
+            account::check(&dir, server.as_deref())?;
+            let server = server.unwrap_or_else(|| account::CLOUD.into());
+            let keys = page(&server, None)?;
+            let name = account::sign_in_with_passkey(&dir, &server, &keys, &name.unwrap_or_else(hostname)).await?;
+            signed_in(&dir, &name, false)
+        }
         ["signup", ref rest @ ..] if rest.len() < 2 => sign_in(&dir, true, rest.first().copied(), server, name).await,
         ["login", ref rest @ ..] if rest.len() < 2 => sign_in(&dir, false, rest.first().copied(), server, name).await,
         ["up"] => {
@@ -140,15 +151,64 @@ async fn run(mut args: Vec<String>) -> Result<()> {
         ["password"] => {
             state::load(&dir)?;
             let (old, new) = (password("Current password: ")?, new_password()?);
+            let passkeys = match account::passkeys(&dir).await {
+                Err(e) if e.to_string() == account::OLD_SERVER => 0,
+                r => r?,
+            };
             let told = change_key(&dir, &old, Change::Password(&new), force).await?;
             println!("Password changed. {told}");
+            if passkeys > 0 {
+                println!(
+                    "Your passkeys ({passkeys}) went with the old password. Delete them where they are kept, and add new ones with `{SUDO}riftdoor passkey on`."
+                );
+            }
+            Ok(())
+        }
+        ["passkey"] => {
+            println!("Passkeys that log in to {}: {}", state::load(&dir)?.email, account::passkeys(&dir).await?);
+            Ok(())
+        }
+        ["passkey", "on"] => {
+            let s = state::load(&dir)?;
+            // Before a passkey is made that couldn't be added.
+            if account::passkeys(&dir).await? >= MAX_PASSKEYS {
+                return Err(format!("{MAX_PASSKEYS} passkeys are as many as an account can have: `riftdoor passkey off` removes them all").into());
+            }
+            let (mut password_now, mut code) = (password("Password: ")?, None);
+            let new = page(&s.server, Some(&s.email))?;
+            // The passkey exists by now, so a mistyped password must not waste it.
+            while let Err(e) = account::add_passkey(&dir, &password_now, code.take(), &new).await {
+                match refusal(&*e) {
+                    Code::NeedCode => code = Some(line("Two-factor code: ")?),
+                    Code::Denied => {
+                        eprintln!("{e}");
+                        password_now = password("Password: ")?;
+                    }
+                    _ => return Err(e),
+                }
+            }
+            println!("Passkey added. On your next device, run: {SUDO}riftdoor login --passkey");
+            Ok(())
+        }
+        ["passkey", "off"] => {
+            account::passkeys(&dir).await?; // or there is nothing to ask a password for
+            let password = password("Password: ")?;
+            if let Err(e) = account::remove_passkeys(&dir, &password, None).await {
+                if !need_code(&*e) {
+                    return Err(e);
+                }
+                account::remove_passkeys(&dir, &password, Some(line("Two-factor code: ")?)).await?;
+            }
+            println!(
+                "No passkey logs in to this account now. Delete them where they are kept too. If one was stolen, change the password as well: only that ends it if the server is dishonest."
+            );
             Ok(())
         }
         ["2fa", "on"] => {
             let s = state::load(&dir)?;
             let auth = keys(&s, &password("Password: ")?)?.auth.to_vec();
             let secret = crypto::random::<20>().to_vec();
-            let key = base32(&secret);
+            let key = crypto::base(crypto::BASE32, &secret);
             println!(
                 "Add this key to your authenticator app:\n\n  {key}\n\nor open this on your phone:\n\n  otpauth://totp/Riftdoor:{}?secret={key}&issuer=Riftdoor\n",
                 s.email
@@ -222,13 +282,28 @@ async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<Stri
     };
     let password = if new { new_password()? } else { password("Password: ")? };
     let mut how = SignIn { new, server, email, password, name: name.unwrap_or_else(hostname), code: None };
-    let name = match account::sign_in(dir, &how).await {
-        Err(e) if need_code(&*e) => {
-            how.code = Some(line("Two-factor code: ")?);
-            account::sign_in(dir, &how).await?
-        }
-        r => r?,
+    let name = loop {
+        let e = match account::sign_in(dir, &how).await {
+            Ok(name) => break name,
+            Err(e) => e,
+        };
+        let prompt = match refusal(&*e) {
+            Code::NeedCode => "Two-factor code: ",
+            Code::Confirm => {
+                match how.code {
+                    None => println!("We sent a code to {}, which shows that the address is yours.", crypto::normal_email(&how.email)),
+                    Some(_) => eprintln!("{e}"),
+                }
+                "Code from the mail: "
+            }
+            _ => return Err(e),
+        };
+        how.code = Some(line(prompt)?);
     };
+    signed_in(dir, &name, new)
+}
+
+fn signed_in(dir: &Path, name: &str, new: bool) -> Result<()> {
     println!("Signed in as \"{name}\" to network {}. Now run: {SUDO}riftdoor install", node::fingerprint(&state::load(dir)?.network));
     if !new {
         println!(
@@ -239,6 +314,53 @@ async fn sign_in(dir: &Path, new: bool, email: Option<&str>, server: Option<Stri
         println!("Nobody can reset your password, us included: it's what unlocks your network. Keep it in a password manager.");
     }
     Ok(())
+}
+
+/// Has a browser use a passkey (or make one for `email`) on the server's page, and takes the code it shows.
+fn page(server: &str, email: Option<&str>) -> Result<crypto::PasswordKeys> {
+    let key = StaticSecret::from(crypto::random::<32>());
+    let email = email.map(|e| format!("/{}", escape(e))).unwrap_or_default();
+    let scheme = if server.contains("://") { "" } else { "https://" };
+    let link = format!("{scheme}{}/passkey#{}{email}", server.trim_end_matches('/'), hex::encode(PublicKey::from(&key).as_bytes()));
+    eprintln!(
+        "Open this link in a browser, here or on any device that has your passkeys:\n\n  {link}\n\nIf there is no such page, the server runs an older Riftdoor.\n"
+    );
+    if std::io::stdin().is_terminal() {
+        browse(&link);
+    }
+    loop {
+        if let Some(secret) = crypto::open_page_code(&key, &password("Paste the code it shows (it stays hidden here): ")?) {
+            return Ok(crypto::passkey_keys(&secret));
+        }
+        eprintln!("That isn't the code from this link's page.");
+    }
+}
+
+/// Opens a link as the person who ran sudo, if there is a screen to open it on. They can always do it by hand.
+fn browse(link: &str) {
+    use std::process::{Command, Stdio};
+    let has = |name| std::env::var_os(name).is_some();
+    if cfg!(windows) {
+        return; // it would run as an administrator, as we do
+    }
+    if !cfg!(target_os = "macos") && !has("DISPLAY") && !has("WAYLAND_DISPLAY") {
+        return;
+    }
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let mut c = match std::env::var("SUDO_USER") {
+        Ok(user) => {
+            let mut c = Command::new("sudo");
+            c.args(["-n", "-u", &user, opener]);
+            c
+        }
+        Err(_) => Command::new(opener),
+    };
+    let _ = c.arg(link).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+/// Percent-encoding, for an address in a link.
+fn escape(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"@.-_".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 #[cfg(windows)]
@@ -327,12 +449,6 @@ fn size(n: u64) -> String {
         1_000_000..1_000_000_000 => format!("{:.1} MB", n as f64 / 1e6),
         _ => format!("{:.1} GB", n as f64 / 1e9),
     }
-}
-
-fn base32(b: &[u8]) -> String {
-    let bits: String = b.iter().map(|b| format!("{b:08b}")).collect();
-    let digit = |c: &[u8; 5]| b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[c.iter().fold(0, |n, b| n * 2 + (b - b'0') as usize)] as char;
-    bits.as_bytes().as_chunks().0.iter().map(digit).collect() // 20 bytes are exactly 32 digits
 }
 
 #[cfg(unix)]
@@ -445,6 +561,10 @@ async fn serve() -> Result<()> {
         public_udp: std::env::var("RIFTDOOR_PUBLIC_UDP").ok().map(|p| p.parse()).transpose()?,
         open_signup: var("RIFTDOOR_SIGNUP", "") == "open",
         trust_proxy: var("RIFTDOOR_TRUST_PROXY", "") == "1",
+        mail: match var("RIFTDOOR_SMTP", "").as_str() {
+            "" => None,
+            url => Some(mail::Mail::parse(url, &var("RIFTDOOR_MAIL_FROM", ""))?),
+        },
     };
     // A connection takes a file, and systems start programs with room for 1024 or fewer.
     #[cfg(unix)]
@@ -463,7 +583,7 @@ async fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn base32_as_authenticators_read_it() {
-        assert_eq!(super::base32(b"12345678901234567890"), "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    fn addresses_in_links() {
+        assert_eq!(super::escape("me+a/b#c@é.com"), "me%2Ba%2Fb%23c@%C3%A9.com");
     }
 }

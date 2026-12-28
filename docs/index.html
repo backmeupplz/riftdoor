@@ -81,7 +81,7 @@
 <section class="steps">
   <h2>Three commands join a device to your network</h2>
   <ol>
-    <li><code>sudo riftdoor signup</code><p>Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>, and Windows needs no <code>sudo</code>.</p></li>
+    <li><code>sudo riftdoor signup</code><p>Make an account with an email address and a password. On every other device it's <code>sudo riftdoor login</code>, with that password or a passkey, and Windows needs no <code>sudo</code>.</p></li>
     <li><code>sudo riftdoor install</code><p>Riftdoor now runs in the background, and starts with the machine.</p></li>
     <li><code>ssh me@nas.rift</code><p>Every device answers at its own name, as if it stood next to you.</p></li>
   </ol>
@@ -94,7 +94,7 @@
   </article>
   <article>
     <h2>The server passes sealed packets it has no key to</h2>
-    <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network. When you remove a device, the others get a new key, and nothing sent under that one opens with the old.</p>
+    <p>Your password never leaves your device, and your network's key only leaves it sealed. Whoever runs the server, us included, can't read your traffic or your devices' names, and can't slip a device of their own into your network. When you remove a device, the others get a new key, and nothing sent under that one opens with the old. Passkeys are optional and the one exception: they work on a page the server gives your browser, so you trust that page while it's open.</p>
   </article>
   <article>
     <h2>Your traffic can leave through any device you trust</h2>
@@ -115,12 +115,12 @@
 
 <section class="honest">
   <h2>What it doesn't do yet</h2>
-  <p>Riftdoor is new. It has no apps for phones yet, a Windows computer can use an exit but not be one, and there are no rules about which of your devices may reach which, no subnet routing and no IPv6 inside the network. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
+  <p>Riftdoor is new. It has no apps for phones yet, a Windows computer can use an exit but not be one, and there are no rules about which of your devices may reach which, no subnet routing and no IPv6 inside the network. Passkeys work, but only with password managers and security keys new enough to unlock an encryption key. Nobody outside the project has audited it. If you need those today, Tailscale has them. The <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">design notes</a> say exactly what is protected, and from whom.</p>
 </section>
 
 <section id="privacy">
   <h2>What Riftdoor Cloud knows about you</h2>
-  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), and for each device a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything on the server at once, and backups of it expire later.</p>
+  <p>It stores your email address, a hash that checks your password, your network's sealed key, your two-factor key if you use one (sealed too), a second hash and sealed key for each passkey you add, and for each device a sealed entry, a copy of your network's key sealed to it, its address in your network and a hash of what it signs in with. When you sign up, Mailgun delivers a mail with a code that shows the address is yours. While you're connected it also sees your IP address, which of your devices talk to each other and when, and how much goes through the relay, and it keeps no log of that. This website has no cookies and no trackers. <code>sudo riftdoor delete-account</code> deletes everything on the server at once, and backups of it expire later.</p>
 </section>
 </main>
 <footer>

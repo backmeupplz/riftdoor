@@ -1,17 +1,18 @@
 # Design
 
-One crate, one binary. `node.rs` is a running device, `server.rs` the server, `crypto.rs` every key, `proto.rs` what goes over the wire, `account.rs` what a person does with an account, `tun.rs` everything that touches the operating system, with `windows.rs` for how Windows does it. The same crate is the library that phone apps are written on: `phone.rs` is its C interface, which [include/riftdoor.h](include/riftdoor.h) explains, and `dns.rs` answers for names there.
+One crate, one binary. `node.rs` is a running device, `server.rs` the server, `crypto.rs` every key, `proto.rs` what goes over the wire, `account.rs` what a person does with an account, `passkey.html` the page a passkey is used on, `mail.rs` the one mail a server sends, `tun.rs` everything that touches the operating system, with `windows.rs` for how Windows does it. The same crate is the library that phone apps are written on: `phone.rs` is its C interface, which [include/riftdoor.h](include/riftdoor.h) explains, and `dns.rs` answers for names there.
 
 ## Who is trusted
 
-Your devices, and your password. The server, the networks in between and whoever records your traffic today to decrypt it later are not.
+Your devices, and your password. The server, the networks in between and whoever records your traffic today to decrypt it later are not. The one exception is yours to make: if you use a passkey, you trust the page the server gives your browser while it is open.
 
 ## Keys
 
 - **Network key**: 32 random bytes made at signup, and again whenever a device is removed or the password changes. Every device of the account has it; the server only has it sealed. It proves that something comes from one of your devices.
-- **Password**: Argon2id (64 MiB, 3 passes, salted with the server's host and the email address) turns it into two unrelated keys on the device. `auth` logs in to that one server, which stores a salted hash of it. `wrap` seals the vault, and never leaves the device.
+- **Password**: Argon2id (64 MiB, 3 passes, salted with the server's host and the email address) turns it into two unrelated keys on the device. `auth` logs in to that one server, which stores a salted hash of it. `wrap` seals the vault, and never leaves the device in the open. It does leave it sealed if you add a passkey.
 - **Vault**: what the server keeps for you under `wrap`: the network key, marks of the last 32 network keys before it, and a random root key made at signup. The root key is only ever in memory, while you sign in, remove a device or change the password.
-- **Change key**: opens new network keys on one device. HKDF makes it from the root key, the device's id and its WireGuard key, so a device can't work out another's, and whoever has the password can make all of them.
+- **Passkey**: gives the server's page a 32-byte secret of its own ([WebAuthn's PRF extension](https://w3c.github.io/webauthn/#prf-extension)), always the same one. HKDF turns it into an `auth` and a `wrap` key: the server stores a hash of the first, and the password's `wrap` sealed with the second. So a passkey opens whatever vault the password does, the one from after a removal too, and changing the password ends every passkey. The secret can't be guessed, so it needs no Argon2.
+- **Change key**: opens new network keys on one device. HKDF makes it from the root key, the device's id and its WireGuard key, so a device can't work out another's, and whoever has the password or a passkey can make all of them.
 - **Member key**: shows that a device was given the network key of the moment by someone with the password. It is made like the change key, but from that network key too, so each new one brings another.
 - **Device key**: each device's own X25519 key for WireGuard. The private half never leaves it.
 - **Pair key**: the preshared key of each pair's WireGuard tunnel, from HKDF over the network key and a fresh ML-KEM-768 exchange. A pair makes a new one when either device restarts and every hour it is in use, as long as the server passes the exchange on.
@@ -40,7 +41,11 @@ All of this is symmetric cryptography, so a quantum computer doesn't change it, 
 
 **Being an exit** gives your other devices the internet, not the machine's own local network, and lets in only answers.
 
-**The connection to the server** is TLS 1.3 with X25519MLKEM768 as the only key exchange offered, so a server without it is refused rather than used with less. The certificate itself is classical, as all public ones are today: forging one needs a quantum computer at the time of the attack, and would gain what the server already has.
+**From the passkey page to the command line**, the secret travels as a code that a person copies, sealed with X25519 and AES-256-GCM to a key the command line made for that one time. The public half is in the part of the link after `#`, which browsers don't send, and the private half never leaves the command line. So a clipboard's history, which may well have both the link and the code, opens nothing with them. A quantum computer could, but only with both of them, and neither is sent over the network by us. The page's own rules (CSP) stop its script from loading or fetching anything, though the server that sets them could change them. A passkey answers only to the server's own domain and the names below it, only after a finger, face or PIN, so a login with one asks for no authenticator code.
+
+**An email address** is confirmed, on a server that sends mail, by a code that has to come back before there is an account. The code is an HKDF over the address, the password's `auth` key and the time, under a key the server makes at each start. It is asked for at signup and nowhere else: mail can't log anyone in, change a password or open a network key.
+
+**The connection to the server** is TLS 1.3 with X25519MLKEM768 as the only key exchange offered, so a server without it is refused rather than used with less. The certificate itself is classical, as all public ones are today: forging one needs a quantum computer at the time of the attack, and would gain what the server already has, which includes giving browsers the passkey page.
 
 **Inside the network**, a packet is accepted only from the address of the device that sent it, or from a public internet address if that device is the exit in use. Riftdoor forwards nothing unless the device offers an exit. The device's address can't be reached or used from any other network it is on (on Linux this needs iptables or nft). That is checked every five seconds too, and `riftdoor status` warns when it can't be set up. It doesn't cover what runs on the device itself: containers and virtual machines whose traffic it translates use its address, as its programs do.
 
@@ -52,11 +57,11 @@ All of this is symmetric cryptography, so a quantum computer doesn't change it, 
 
 Accounts don't trust each other, and anyone can make one. Every request and relayed packet is checked against the device it comes from at that moment, so a removed device or a deleted account loses its open connections too. Account and device ids are random and never used again.
 
-Wrong passwords are counted by the network they come from, not by account, so nobody can lock an owner out, and an email address without an account gets the same answer as a wrong password. Wrong two-factor codes count by account, since they take the right password: ten an hour. Signing up does tell whether an address already has an account.
+Wrong passwords are counted by the network they come from, not by account, so nobody can lock an owner out, and an email address without an account gets the same answer as a wrong password. Wrong two-factor codes count by account, since they take the right password: ten an hour. Signing up does tell whether an address already has an account, except on a server that confirms addresses: there only whoever reads its mail learns that. Such a server sends at most 5 mails an hour to one address, 50 for one network and 1,000 in all.
 
 Everything has a limit: 1,000 devices in an account, 10,000 connections and 500 from one network, 32 MB waiting for an account's slow devices and 1 GB for everyone's, 20 seconds to take a frame, 2 minutes to sign in. A request may have 8 KB before signing in and 64 KB after. Only a new network key, which takes the password, may have up to 4 MB, and that counts as waiting. A device that signs in and never comes up is forgotten after an hour, or when the network key changes, and one that comes up without the network key shows as a warning in `riftdoor status`.
 
-A copy of the database has email addresses, sealed records and network keys, and hashes of tokens and passwords. Two-factor keys are in it sealed with the password's `auth`.
+A copy of the database has email addresses, sealed records and network keys, and hashes of tokens, passwords and what passkeys log in with. Two-factor keys are in it sealed with the password's `auth`.
 
 ## Releases
 
@@ -73,16 +78,21 @@ What runs as root should be root's. The folder Homebrew or Scoop installs to bel
 
 ## What the server sees
 
-Email addresses, IP addresses, how many devices you have and when they're online, which of them talk to each other and when, how much of that goes through the relay, and each device's place in 10.213.0.0/16. Not names, keys, contents, or how much goes directly.
+Email addresses, IP addresses, how many passkeys you have, how many devices you have and when they're online, which of them talk to each other and when, how much of that goes through the relay, and each device's place in 10.213.0.0/16. Not names, keys, contents, or how much goes directly.
 
 ## Known limits
 
 - The server can try to guess a password against its hash or the sealed network key, at Argon2id's price for each guess. The 12-character minimum is there for this, and a password manager is better.
+- Whoever uses a passkey trusts the server's page while it is open. A dishonest server could serve one that keeps the secret, and with it open the vault. The command line can't check what a browser was given. An account that never uses a passkey isn't exposed to this.
+- Browsers let any page on the server's domain, on any port, or on a name below it ask for the same secret, with one touch of the passkey. So a server needs a name of its own (`riftdoor.example.com`, not `example.com`) that nothing else runs on or below.
+- A passkey can be phished like a password, though with more work: someone would have to send you a link to the real page and then get the code it shows from you. The page says so.
+- Whoever knows the password can add a passkey, and it works until the password changes, though `riftdoor remove` doesn't end it. `riftdoor passkey` counts them and `riftdoor passkey off` removes them all. A dishonest server can ignore that, and a passkey it kept goes on opening the vault, later ones too, until the password changes.
+- A dishonest server could keep what a passkey opened after the password changed, and with it let the passkey into the old network. So delete old passkeys where they are kept, as `riftdoor password` says, and compare the fingerprints after signing in.
 - A device that hasn't heard of a removal goes on trusting the old network key, and with it the removed device. The server can keep it from hearing, and so can anyone who blocks its connection to the server. `riftdoor status` shows a fingerprint of the network key, which must be the same on all your devices and different after each change.
 - A device that signs in after a removal can be given the old vault by a dishonest server, for as long as the password is the same. Its fingerprint is then the old one. So after losing a device, change the password too, on the same device that you removed it from: another one might not have heard of the removal, and would then start from the old network key.
 - Someone who has two of your devices can let the first back in with the second, until you remove that one too.
 - A device can call itself anything, and a dishonest server can leave devices out. `riftdoor remove` and `riftdoor password` therefore end with the names of the devices that got the new key, which is the list to check.
-- Whoever had the password *and* the vault it opened, which takes signing in with it or a dishonest server, has the root key. Changing the password doesn't take that back. If a dishonest server also helps them, they can follow every later network key, and the way out is a new account.
+- Whoever had the password or a passkey, *and* the vault it opened, which takes signing in with it or a dishonest server, has the root key. Changing the password doesn't take that back. If a dishonest server also helps them, they can follow every later network key, and the way out is a new account.
 - `riftdoor logout` doesn't change the network key: it deletes it from the device that leaves. If a stolen device is gone from the list because someone logged it out, change the password, which changes the network key as well.
 - A device that misses more than 32 changes has to sign in again, and so does one that signed in but never ran before the next change.
 - On Windows, a power cut within moments of a change can leave a device with the network key from before. It gets the new one when it next connects, unless the server is dishonest.
@@ -108,6 +118,9 @@ Email addresses, IP addresses, how many devices you have and when they're online
 - **WireGuard** rather than a protocol of our own: the part that carries traffic is the part to reinvent last.
 - **One connection to the server** does everything: login, the device list, setting up paths and the relay. It is an HTTP request that upgrades to our own frames, so it works behind any proxy and on any network that allows the web. One UDP port tells devices their public address.
 - **Commands and the running device talk through two files**: commands write `state.json`, the device writes `status.json` (and keeps its own address, the others' and the server's in `memory.json`, and a new network key in `network.key`, which a command writes too). There is no socket and no local API to secure.
+- **A code to copy from the passkey page**, rather than a page that calls back to the command line: it works when the browser is on another machine, as it is for most servers, and there is no local port to secure.
+- **The server doesn't check a passkey's signature.** It checks the PRF secret, as it does a password. A signature would add nothing, since whoever has the secret can open the vault as well, and it would take parsers for several key formats.
+- **A new password ends the passkeys** rather than moving them along. Someone changes it because the old one may be known, and whoever knew it could have added a passkey.
 - **Names go in the hosts file.** It needs no DNS server and works offline. Phones have none, hence the small resolver above.
 - **[Wintun](https://www.wintun.net)** on Windows, which loads only signed drivers. Its DLL is WireGuard's own signed build, version 0.14.1, unchanged in `wintun/` and in the binary, which writes it next to `state.json` to load it.
 - **A phone's system owns the address, routes and DNS**, so the library works them out and the app only applies them. What keeps traffic from leaking, such as IPv6 going into the tunnel with an exit in use, is then decided in one place for every system.

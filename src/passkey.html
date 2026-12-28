@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Riftdoor passkey</title>
+<style nonce="NONCE">
+* { box-sizing: border-box; margin: 0 }
+body { min-height: 100vh; display: grid; place-content: center; gap: 24px; padding: 32px 20px; background: #04070d; color: #e9f1f5; font: 18px/1.6 system-ui, sans-serif }
+body > * { width: min(100%, 34rem) }
+h1 { font-size: 34px; line-height: 1.15; text-wrap: balance }
+button { font: 600 18px system-ui, sans-serif; padding: 12px 24px; border: 0; border-radius: 8px; background: #7dffcf; color: #04070d; cursor: pointer; justify-self: start; width: auto }
+:focus-visible { outline: 3px solid #ffb566; outline-offset: 4px }
+code { font: 16px/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; color: #ffb566 }
+#code { padding: 16px; border: 1px solid #22303c; border-radius: 8px }
+footer, a { color: #a3b4c0; font-size: 16px }
+[hidden] { display: none !important }
+</style>
+<h1 id="title">Riftdoor passkey</h1>
+<p id="text" role="status">This page needs JavaScript.</p>
+<button id="go" hidden></button>
+<code id="code" hidden></code>
+<button id="copy" hidden>Copy the code</button>
+<footer>Everything here happens in your browser, and this page sends nothing anywhere. <a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(passkeys)">Send feedback…</a></footer>
+<script nonce="NONCE">
+// The link is #<public key of the terminal that made it>, and /<email> to make a passkey rather than use one. A passkey
+// gives this site a secret of its own (WebAuthn's prf), which goes to that terminal as a code that only it can open.
+const $ = id => document.getElementById(id);
+const [key, address = ''] = location.hash.slice(1).split('/');
+let email, made;
+try { email = decodeURIComponent(address) } catch { email = ' ' }
+onhashchange = () => location.reload(); // a new link, opened in this tab
+history.replaceState(null, '', location.pathname);
+const random = n => crypto.getRandomValues(new Uint8Array(n));
+const bytes = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16));
+const hex = b => Array.from(new Uint8Array(b), x => x.toString(16).padStart(2, '0')).join('');
+const extensions = { prf: { eval: { first: new TextEncoder().encode('riftdoor passkey v1') } } };
+const say = text => { $('text').textContent = text };
+
+const make = () => navigator.credentials.create({ publicKey: {
+  rp: { name: 'Riftdoor' },
+  // With the date, since a new password ends the older ones, and a list of passkeys may still show those.
+  user: { id: random(32), name: `${email} (${new Date().toLocaleDateString()})`, displayName: email },
+  challenge: random(32),
+  pubKeyCredParams: [-8, -7, -257].map(alg => ({ type: 'public-key', alg })),
+  authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+  extensions,
+} });
+const use = () => navigator.credentials.get({ publicKey: {
+  challenge: random(32),
+  allowCredentials: made ? [{ type: 'public-key', id: made }] : [],
+  userVerification: 'required',
+  extensions,
+} });
+
+async function seal(secret) {
+  const { subtle } = crypto;
+  const ours = await subtle.generateKey('X25519', false, ['deriveBits']);
+  const [mine, theirs] = [new Uint8Array(await subtle.exportKey('raw', ours.publicKey)), bytes(key)];
+  const shared = await subtle.deriveBits({ name: 'X25519', public: await subtle.importKey('raw', theirs, 'X25519', false, []) }, ours.privateKey, 256);
+  const aes = await subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array([...mine, ...theirs]), info: new TextEncoder().encode('riftdoor page') },
+    await subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']), { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  return hex(mine) + hex(await subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, aes, secret));
+}
+
+async function go() {
+  const making = email && !made;
+  const passkey = await (making ? make() : use());
+  const { prf } = passkey.getClientExtensionResults();
+  if (!prf?.results?.first) {
+    if (!making || prf?.enabled === false) {
+      say('This passkey can’t unlock a network, because its password manager or security key doesn’t support that (WebAuthn’s PRF extension). Try one from another place, such as iCloud Keychain, Google Password Manager or a recent security key.');
+      made = undefined;
+      $('go').textContent = 'Try another';
+      return;
+    }
+    made = passkey.rawId; // many give the secret only when used, and a browser may want a click for that
+    say('Your passkey is saved. Use it once now, so it can unlock your network.');
+    $('go').textContent = 'Use the new passkey';
+    return;
+  }
+  $('code').textContent = await seal(prf.results.first);
+  say(`Paste this code where you ran riftdoor${email ? ', and your passkey is added to your account' : ''}. Give it to nobody: whoever sent you the link to this page could get into your network with it.`);
+  $('go').hidden = true;
+  $('code').hidden = $('copy').hidden = false;
+  $('copy').focus();
+}
+
+$('go').onclick = () => go().catch(e => say(e.name === 'NotAllowedError' ? 'No passkey was used. Try again when you’re ready.' : `That didn’t work: ${e.message}`));
+$('copy').onclick = async () => {
+  await navigator.clipboard.writeText($('code').textContent);
+  $('copy').textContent = 'Copied';
+};
+
+if (!/^[0-9a-f]{64}$/.test(key) || /\s/.test(email)) {
+  say('Open this page with the link riftdoor gives you. Each link works once, so run the command again for a new one.');
+} else if (!window.PublicKeyCredential) {
+  say('This browser can’t use passkeys here. Try another browser, and an address that starts with https://.');
+} else {
+  $('title').textContent = email ? 'Make a passkey for your network' : 'Log in with your passkey';
+  say(`${email ? `It will log ${email} in` : 'It logs a new device in'} on ${location.host}. Go on only if you ran riftdoor yourself just now.`);
+  $('go').textContent = email ? 'Make a passkey' : 'Use a passkey';
+  $('go').hidden = false;
+  crypto.subtle.generateKey('X25519', false, ['deriveBits']).catch(() => { // before a passkey is made for nothing
+    $('go').hidden = true;
+    say('This browser is too old for this page. Update it, or try another.');
+  });
+}
+</script>
+</html>

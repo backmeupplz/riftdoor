@@ -2,6 +2,7 @@ pub mod account;
 pub mod crypto;
 pub mod dns;
 pub mod link;
+pub mod mail;
 pub mod node;
 #[cfg(unix)]
 pub mod phone;

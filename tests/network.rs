@@ -15,16 +15,17 @@ use std::{
 
 use riftdoor::crypto::{self, NewKey, PasswordKeys, Vault};
 use riftdoor::link::connect;
+use riftdoor::mail::Mail;
 use riftdoor::proto::{self, Code, Frame, Kept, Msg, Record};
 use riftdoor::state::{self, State, Status};
+use riftdoor::{account, node, server, tun::Tun};
 #[cfg(unix)]
 use riftdoor::{dns, phone};
-use riftdoor::{node, server, tun::Tun};
 #[cfg(unix)]
 use serde_json::{Value, json};
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -35,11 +36,16 @@ struct Net {
 
 impl Net {
     async fn start(open: bool) -> Net {
+        Net::start_with(open, None).await
+    }
+
+    async fn start_with(open_signup: bool, mail: Option<Mail>) -> Net {
         let dir = std::env::temp_dir().join(format!("riftdoor-test-{:016x}", u64::from_be_bytes(crypto::random())));
         std::fs::create_dir_all(&dir).unwrap();
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let db = dir.join("server.db").to_str().unwrap().into();
-        let s = server::start(server::Config { db, http: local, udp: local, public_udp: None, open_signup: open, trust_proxy: false }).await.unwrap();
+        let config = server::Config { db, http: local, udp: local, public_udp: None, open_signup, trust_proxy: false, mail };
+        let s = server::start(config).await.unwrap();
         Net { url: format!("http://{}", s.http), dir }
     }
 
@@ -207,7 +213,7 @@ fn keys() -> PasswordKeys {
 }
 
 fn signup(sealed: Vec<u8>) -> Msg {
-    Msg::Signup { email: EMAIL.into(), auth: keys().auth.into(), sealed }
+    Msg::Signup { email: EMAIL.into(), auth: keys().auth.into(), sealed, code: None }
 }
 
 fn login(auth: &[u8], code: Option<String>) -> Msg {
@@ -903,6 +909,176 @@ async fn a_phone() {
     assert_eq!(app.call(delete(password)).await, json!({"ok": null}));
     app.start();
     assert!(app.until(|s| s.stopped.take()).await.contains("isn't signed in"));
+}
+
+/// What `account::add_passkey` sends for a passkey with these keys.
+fn add_passkey(auth: &[u8], passkey: &PasswordKeys) -> Msg {
+    let sealed = crypto::seal(&passkey.wrap, b"passkey", &[&keys().wrap[..], EMAIL.as_bytes()].concat());
+    Msg::Passkey { auth: auth.into(), code: None, passkey: passkey.auth.into(), sealed }
+}
+
+#[tokio::test]
+async fn a_passkey_logs_in_until_the_password_changes() {
+    let net = Net::start(false).await;
+    let (mut a, _b, _c) = three(&net).await;
+    let (auth, passkey) = (keys().auth, crypto::passkey_keys(&crypto::random()));
+    let enter = || net.say(Msg::LoginPasskey { passkey: passkey.auth.into() });
+
+    assert_eq!(refused(enter().await), Code::Denied);
+    assert_eq!(refused(net.say(add_passkey(&auth, &passkey)).await), Code::Other, "only from a signed-in device");
+    assert_eq!(refused(net.ask(&a.state, add_passkey(&[9; 32], &passkey)).await), Code::Denied, "and only with the password");
+    assert_eq!(refused(enter().await), Code::Denied);
+    assert_eq!(net.ask(&a.state, add_passkey(&auth, &passkey)).await, Msg::Ok);
+    assert_eq!(refused(net.ask(&a.state, add_passkey(&auth, &passkey)).await), Code::Other, "it's there already");
+    assert_eq!(net.ask(&a.state, Msg::Passkeys { count: 0 }).await, Msg::Passkeys { count: 1 });
+
+    // Removing a device changes the network key, and a passkey opens the new one.
+    let (before, ..) = net.remove(&mut a, "c").await;
+    let dir = net.dir.join("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    account::sign_in_with_passkey(&dir, &net.url, &passkey, "d").await.unwrap();
+    let mut d = Device { state: state::load(&dir).unwrap(), dir, nic: None, task: None };
+    assert_eq!((&d.state.network, &d.state.email[..]), (&state::load(&a.dir).unwrap().network, EMAIL));
+    assert_ne!(d.state.network, before.network);
+    d.start();
+    d.until("saw the others", |s| s.connected && s.devices.iter().filter(|d| d.online).count() == 2).await;
+    a.until("saw it", |s| s.devices.iter().any(|d| d.name == "d" && d.online)).await;
+    d.reaches(&a).await;
+    // It is a device like any other, so it gets the next key too.
+    let (_, kept, lost) = net.remove(&mut a, "b").await;
+    assert_eq!((kept, lost), (vec!["d".to_string()], vec![]));
+
+    // It needs no authenticator code, but adding or removing one does.
+    let (secret, step) = (crypto::random::<20>().to_vec(), std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() / 30);
+    let on = Msg::TwoFactor { auth: auth.into(), secret: secret.clone(), code: crypto::totp(&secret, step) };
+    assert_eq!(net.ask(&a.state, on).await, Msg::Ok);
+    assert_eq!(refused(net.ask(&a.state, add_passkey(&auth, &crypto::passkey_keys(&[8; 32]))).await), Code::NeedCode);
+    let off = Msg::Passkey { auth: auth.into(), code: None, passkey: vec![], sealed: vec![] };
+    assert_eq!(refused(net.ask(&a.state, off).await), Code::NeedCode);
+    let session = enter().await;
+    let Msg::Session { sealed: was, .. } = &session else { panic!("{session:?}") };
+
+    // A new password ends it, since whoever knew the old one could have added it.
+    let unlock = Msg::Unlock { auth: auth.into(), code: Some(crypto::totp(&secret, step + 1)) };
+    let rekey = Msg::Rekey { was: was.clone(), sealed: vec![6; 72], auth: vec![5; 32], devices: vec![] };
+    assert_eq!(net.ask_all(&a.state, vec![unlock, rekey]).await.1[1], Msg::Ok);
+    assert_eq!(refused(enter().await), Code::Denied);
+}
+
+#[tokio::test]
+async fn removed_passkeys_are_out() {
+    let net = Net::start(true).await;
+    let (auth, passkey) = (keys().auth.to_vec(), |n| Msg::LoginPasskey { passkey: vec![n; 32] });
+    let mut devices = Vec::new();
+    for (n, email) in [(1, EMAIL), (2, "you@example.com")] {
+        let s = net.say(Msg::Signup { email: email.into(), auth: auth.clone(), sealed: vec![n; 72], code: None }).await;
+        let Msg::Session { token, id, .. } = s else { panic!("{s:?}") };
+        let d = node::new_state(net.url.clone(), email.into(), id, token, &Vault::default(), "a".into());
+        let add = Msg::Passkey { auth: auth.clone(), code: None, passkey: vec![n; 32], sealed: vec![n + 10; 72] };
+        assert_eq!(net.ask(&d, add).await, Msg::Ok);
+        devices.push(d);
+    }
+    let gives = |m: Msg, n: u8| matches!(m, Msg::Session { sealed, passkey, .. } if sealed == [n; 72] && passkey == [n + 10; 72]);
+    let off = |auth| Msg::Passkey { auth, code: None, passkey: vec![], sealed: vec![] };
+    assert_eq!(refused(net.ask(&devices[0], off(vec![9; 32])).await), Code::Denied);
+    assert!(gives(net.say(passkey(1)).await, 1));
+    assert_eq!(net.ask(&devices[0], off(auth.clone())).await, Msg::Ok);
+    assert_eq!(refused(net.say(passkey(1)).await), Code::Denied);
+    assert!(gives(net.say(passkey(2)).await, 2), "someone else's stays");
+    assert_eq!(net.ask(&devices[1], Msg::DeleteAccount { auth, code: None }).await, Msg::Ok);
+    assert_eq!(refused(net.say(passkey(2)).await), Code::Denied, "it goes with its account");
+}
+
+#[tokio::test]
+async fn the_passkey_page_runs_only_its_own_script() {
+    let net = Net::start(false).await;
+    let mut s = TcpStream::connect(net.url.trim_start_matches("http://")).await.unwrap();
+    s.write_all(b"GET /passkey HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).await.unwrap();
+    let nonce = page.split("script-src 'nonce-").nth(1).unwrap().split('\'').next().unwrap();
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("default-src 'none'") && page.contains("frame-ancestors 'none'"));
+    assert!(page.contains(&format!("<script nonce=\"{nonce}\">")) && !page.contains("NONCE"));
+}
+
+/// A mail server for one mail: gives its recipient and text.
+async fn take_mail(l: &TcpListener) -> (String, String) {
+    let mut s = BufReader::new(l.accept().await.unwrap().0);
+    let (mut to, mut text, mut data) = (String::new(), String::new(), false);
+    s.write_all(b"220 hello\r\n").await.unwrap();
+    loop {
+        let mut line = String::new();
+        s.read_line(&mut line).await.unwrap();
+        let reply = match line.trim_end() {
+            "." => {
+                s.write_all(b"250 queued\r\n").await.unwrap();
+                return (to, text);
+            }
+            _ if data => {
+                text += &line;
+                continue;
+            }
+            "DATA" => {
+                data = true;
+                "354 go on\r\n"
+            }
+            l if l.starts_with("EHLO") => "250-hi\r\n250 8BITMIME\r\n",
+            l => {
+                to = l.strip_prefix("RCPT TO:").map_or(to, Into::into);
+                "250 ok\r\n"
+            }
+        };
+        s.write_all(reply.as_bytes()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_account_needs_the_code_from_its_mail() {
+    let smtp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mail = Mail::parse(&format!("smtp://{}", smtp.local_addr().unwrap()), "door@example.com").unwrap();
+    let net = Net::start_with(true, Some(mail)).await;
+    let signup = |email: &str, auth: u8, code: Option<&str>| {
+        net.say(Msg::Signup { email: email.into(), auth: vec![auth; 32], sealed: vec![1; 72], code: code.map(Into::into) })
+    };
+    let (reply, (to, text)) = tokio::join!(signup(" Me@example.com", 1, None), take_mail(&smtp));
+    assert_eq!((refused(reply), to.as_str()), (Code::Confirm, "<me@example.com>"));
+    let year = text.split("\r\nDate: ").nth(1).unwrap().split(' ').nth(2).unwrap();
+    assert!(year.parse::<u32>().unwrap() > 2025, "{text}");
+    let code = text.split("Your Riftdoor code is ").nth(1).unwrap().split("\r\n").next().unwrap();
+
+    assert_eq!(refused(net.say(login(&[1; 32], None)).await), Code::Denied, "no account until then");
+    assert_eq!(refused(signup(EMAIL, 1, Some("000000000000")).await), Code::Confirm);
+    assert_eq!(refused(signup("you@example.com", 1, Some(code)).await), Code::Confirm, "another address");
+    assert_eq!(refused(signup(EMAIL, 2, Some(code)).await), Code::Confirm, "another password");
+    assert!(matches!(signup(EMAIL, 1, Some(&code.to_uppercase())).await, Msg::Session { .. }));
+
+    // The code can't change a password, and only the mailbox's owner hears that the address has an account.
+    let (reply, (_, text)) = tokio::join!(signup(EMAIL, 2, None), take_mail(&smtp));
+    assert_eq!(refused(reply), Code::Confirm);
+    let code = text.split("Your Riftdoor code is ").nth(1).unwrap().split("\r\n").next().unwrap();
+    assert_eq!(refused(signup(EMAIL, 2, Some(code)).await), Code::Other);
+    assert_eq!(refused(net.say(login(&[2; 32], None)).await), Code::Denied);
+    assert!(matches!(net.say(login(&[1; 32], None)).await, Msg::Session { .. }));
+
+    for _ in 0..3 {
+        let (reply, _) = tokio::join!(signup(EMAIL, 3, None), take_mail(&smtp));
+        assert_eq!(refused(reply), Code::Confirm);
+    }
+    assert_eq!(refused(signup(EMAIL, 3, None).await), Code::Other, "no more mail to one address this hour");
+}
+
+#[tokio::test]
+async fn a_closed_server_sends_no_mail() {
+    let smtp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mail = Mail::parse(&format!("smtp://{}", smtp.local_addr().unwrap()), "door@example.com").unwrap();
+    let net = Net::start_with(false, Some(mail)).await;
+    let (_, (_, text)) = tokio::join!(net.say(signup(vec![1; 72])), take_mail(&smtp));
+    let code = text.split("Your Riftdoor code is ").nth(1).unwrap().split("\r\n").next().unwrap();
+    let first = Msg::Signup { email: EMAIL.into(), auth: keys().auth.into(), sealed: vec![1; 72], code: Some(code.into()) };
+    assert!(matches!(net.say(first).await, Msg::Session { .. }));
+    let Msg::Error { text, .. } = net.say(signup(vec![1; 72])).await else { panic!() };
+    assert!(text.contains("isn't taking new accounts"), "{text}");
+    assert!(timeout(Duration::from_millis(200), smtp.accept()).await.is_err());
 }
 
 /// Answers every ping, whatever address it was for.

@@ -27,9 +27,9 @@ ssh me@nas.rift
 
 - **Direct connections.** Two devices behind different routers find a direct path between them, and use an encrypted relay through the server where a network allows nothing else.
 - **Exits.** `sudo riftdoor offer-exit on` on one device and `sudo riftdoor exit <name>` on another sends all of the second one's internet traffic out through the first, DNS included. Until `sudo riftdoor exit off`, that traffic goes through the exit or nowhere: also when the exit is away, or Riftdoor stops or crashes. On Linux, using an exit needs iproute2, and being one needs iptables or nft.
-- **Accounts.** An email address and a password, with an authenticator code if you turn it on (`sudo riftdoor 2fa on`). Nobody can reset the password, because it's what unlocks your network.
-- **Removing a device.** `sudo riftdoor remove <name>` takes the password and gives the devices that stay a new network key. A lost device's old key is worthless with each of them once it has the new one, and devices that are off get theirs when they come back. `sudo riftdoor password` changes that key too.
-- **A server that can't look in.** It passes sealed packets between your devices and never has a key to them. It can't read your devices' names, and it can't add a device of its own. [DESIGN.md](DESIGN.md) says exactly what it does see.
+- **Accounts.** An email address and a password, with an authenticator code if you turn it on (`sudo riftdoor 2fa on`). With a passkey (`sudo riftdoor passkey on`), a new device needs neither: `sudo riftdoor login --passkey` gives a link to open in any browser that has your passkeys. Nobody can reset the password, because it's what unlocks your network.
+- **Removing a device.** `sudo riftdoor remove <name>` takes the password and gives the devices that stay a new network key. A lost device's old key is worthless with each of them once it has the new one, and devices that are off get theirs when they come back. `sudo riftdoor password` changes that key too, and ends your passkeys, so add new ones after it.
+- **A server that can't look in.** It passes sealed packets between your devices and never has a key to them. It can't read your devices' names, and it can't add a device of its own. If you choose to use a passkey, you do trust the page it gives your browser while that is open. [DESIGN.md](DESIGN.md) says exactly what it does see.
 
 ## Status
 
@@ -39,6 +39,8 @@ ssh me@nas.rift
 | macOS (Apple silicon, Intel) | Command line only. Every push tests the interface, names, using an exit, being one, and running in the background |
 | Windows 10 and 11 (x86-64, ARM64) | Command line only. Every push tests the installer, the service, names and using an exit without leaks, on Windows 11 (ARM64) and Windows Server (x86-64). It can't be an exit for others yet, and WSL 2 and other virtual machines on it can [get around the exit](DESIGN.md#known-limits) |
 | Android, iPhone and iPad | No apps yet. The library for them is there ([include/riftdoor.h](include/riftdoor.h)). Every push tests it on computers, builds it for Android and checks that it compiles for iOS |
+
+Passkeys need a browser and a password manager or security key with WebAuthn's PRF extension. Every push tests them in Chrome with a simulated authenticator. They belong to the server's domain, so they stop working if it moves to another. Give your own server a name that nothing else runs on or below, such as `riftdoor.example.com`: any page there could ask for the same passkeys.
 
 It also has no access rules between your devices, no subnet routing, no HTTPS certificates for names, and no IPv6 inside the network. Nobody outside the project has audited it. On an account from version 0.1, the first removal or password change signs the other devices out, and `riftdoor` lists them and stops until you add `--force`.
 
@@ -105,6 +107,7 @@ The first account to sign up is the only one there will ever be, unless you chan
 |---|---|
 | `RIFTDOOR_SIGNUP=open` | Anyone can sign up. Each account is its own network. |
 | `RIFTDOOR_TRUST_PROXY=1` | Count login attempts and connections by the address the proxy puts in `X-Forwarded-For`. Set it behind a proxy, and only there. Caddy needs nothing else; in nginx, add `proxy_set_header X-Forwarded-For $remote_addr;`, or clients can put any address there. |
+| `RIFTDOOR_SMTP`, `RIFTDOOR_MAIL_FROM` | Confirm that an email address belongs to whoever signs up with it, by mailing a code. Such as `smtps://user:password@smtp.example.com:465` and `riftdoor@example.com`. `smtp://host:25` sends unencrypted, so use it only for a mail server on the same machine. Without them, addresses aren't checked. |
 | `RIFTDOOR_ADDR`, `RIFTDOOR_UDP` | Where it listens: `0.0.0.0:8080` and `0.0.0.0:7433`. |
 | `RIFTDOOR_PUBLIC_UDP` | The UDP port devices should use, if it's published under another number. |
 | `RIFTDOOR_DB` | The SQLite database: `riftdoor.db`, or `/data/riftdoor.db` in the image. |

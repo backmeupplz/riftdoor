@@ -22,6 +22,7 @@ jobs:
           rustup update stable --no-self-update && rustup target add x86_64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl
       - run: tests/e2e.sh target/x86_64-unknown-linux-musl/release/riftdoor
+      - run: node tests/passkey.mjs target/x86_64-unknown-linux-musl/release/riftdoor
       - name: The .deb, .rpm and AUR packages
         run: |
           mkdir dist && tar -czf dist/riftdoor-x86_64-unknown-linux-musl.tar.gz -C target/x86_64-unknown-linux-musl/release riftdoor
