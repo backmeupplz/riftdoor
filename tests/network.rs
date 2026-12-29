@@ -1118,6 +1118,16 @@ async fn a_network_for_apps() {
     let (auth, code) = (crypto::password_keys("127.0.0.1", EMAIL, password).auth.into(), crypto::totp(&secret, step - 1));
     assert_eq!(net.ask(me, Msg::TwoFactor { auth, secret, code }).await, Msg::Ok);
     println!("ready: {}", net.url);
+    // So that an app sees traffic and how it gets there.
+    let laptop = devices.remove(1);
+    tokio::spawn(async move {
+        loop {
+            for ip in laptop.status().devices.iter().filter(|d| d.online).map(|d| d.ip) {
+                laptop.send(laptop.ip(), ip, &[0; 1200]).await;
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    });
     loop {
         println!("code: {}", mailed(take_mail(&smtp).await));
     }

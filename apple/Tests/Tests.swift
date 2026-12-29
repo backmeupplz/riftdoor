@@ -120,9 +120,10 @@ final class Tests: XCTestCase {
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Exit'")).firstMatch.tap()
         press("nas")
         see("All your internet traffic goes out through nas")
+        try shoot("exit")
         app.staticTexts["laptop"].firstMatch.tap()
         see("laptop.rift")
-        see("Nothing right now")
+        see("Direct, ")
         try shoot("device")
         XCUIDevice.shared.orientation = .landscapeLeft
         see("laptop.rift")

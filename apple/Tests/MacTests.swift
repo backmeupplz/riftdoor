@@ -56,13 +56,16 @@ final class MacTests: XCTestCase {
         try until("reached nas.rift") { try ping("nas.rift") }
         XCTAssertFalse(try ping("192.0.2.1"))
         choose(exit: "nas")
+        see("All your internet traffic goes out through nas")
         try until("went through the exit") { try ping("192.0.2.1") }
         try until("reached nas.rift with the exit") { try ping("nas.rift") }
-        choose(exit: "None")
-        try until("stopped using the exit") { try !ping("192.0.2.1") }
+        app.windows.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'laptop,'")).firstMatch.click()
+        see("Direct, ")
         if let shots = environment["SHOTS"], !shots.isEmpty {
             try app.windows.firstMatch.screenshot().pngRepresentation.write(to: URL(filePath: shots).appending(path: "mac.png"))
         }
+        choose(exit: "None")
+        try until("stopped using the exit") { try !ping("192.0.2.1") }
 
         app.windows.switches.firstMatch.click()
         see("Turn it on to reach your devices")

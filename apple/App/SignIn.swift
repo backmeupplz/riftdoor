@@ -154,7 +154,7 @@ private struct SignInForm: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 12) {
                     if let problem = model.problem { Problem(text: problem) }
-                    Text("The server keeps your email address. While you're connected it sees your IP address and which of your devices talk to each other, but not what they say. [Privacy policy](\(Links.privacy.absoluteString))")
+                    Text("The server keeps your email address and a list of your devices, whose names it can't read. While you're connected it sees your IP address and which of your devices talk to each other, but not what they say. Riftdoor Cloud uses this only to run your network, and never sells it. [Privacy policy](\(Links.privacy.absoluteString))")
                 }
                 .padding(.top, 8)
             }

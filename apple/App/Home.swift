@@ -9,9 +9,16 @@ struct Home: View {
         NavigationSplitView {
             List(selection: $selected) {
                 Section { ThisDevice() }
+                #if os(macOS)
+                Section { // a sidebar there shows no footers
+                    ExitPicker()
+                    ExitNote().font(.caption).foregroundStyle(.secondary)
+                }
+                #else
                 Section { ExitPicker() } footer: { ExitNote() }
+                #endif
                 Section("Devices") {
-                    ForEach(model.devices) { DeviceRow(device: $0) }
+                    ForEach(model.devices) { DeviceRow(device: $0, selected: $0.id == selected) }
                     if model.devices.isEmpty {
                         if model.tunnel == .on { NoDevices() } else { Text("They show up once you're connected.").foregroundStyle(.secondary) }
                     }
@@ -45,6 +52,18 @@ struct Home: View {
 private struct ThisDevice: View {
     @Environment(Model.self) private var model
 
+    var body: some View {
+        // Its label is a view of its own, since it changes with all traffic. A switch on a Mac that is drawn again during a click
+        // stays as it is.
+        Toggle(isOn: Binding { model.vpn.on } set: { on in Task { await model.turn(on: on) } }) { ThisDeviceStatus() }
+            .toggleStyle(.switch)
+            .disabled(model.busy)
+    }
+}
+
+private struct ThisDeviceStatus: View {
+    @Environment(Model.self) private var model
+
     private var title: LocalizedStringKey {
         switch model.tunnel {
         case .on: "Connected"
@@ -61,18 +80,14 @@ private struct ThisDevice: View {
     }
 
     var body: some View {
-        Toggle(isOn: Binding { model.vpn.on } set: { on in Task { await model.turn(on: on) } }) {
-            HStack(spacing: 16) {
-                Door(open: model.tunnel == .on).frame(height: 64)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.title3).bold()
-                    ForEach(details, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
-                }
+        HStack(spacing: 16) {
+            Door(open: model.tunnel == .on).frame(height: 64)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.title3).bold()
+                ForEach(details, id: \.self) { Text($0).font(.subheadline).foregroundStyle(.secondary) }
             }
-            .padding(.vertical, 6)
         }
-        .toggleStyle(.switch)
-        .disabled(model.busy)
+        .padding(.vertical, 6)
     }
 }
 
@@ -80,29 +95,42 @@ struct ExitPicker: View {
     @Environment(Model.self) private var model
 
     var body: some View {
-        Picker("Exit", selection: Binding { model.account?.exit } set: { exit in Task { await model.use(exit: exit) } }) {
-            Text("None").tag(String?.none)
-            ForEach(model.exits) { Text($0.name).tag(String?.some($0.name)) }
-            // Still chosen, though it has left or no longer offers it.
-            if let exit = model.account?.exit, !model.exits.contains(where: { $0.name == exit }) {
-                Text(!exit.isEmpty ? exit : model.tunnel == .on ? "A removed device" : "Not known yet").tag(String?.some(exit))
-            }
-        }
-        .pickerStyle(.menu)
-        .disabled(model.busy)
+        let exits = Set(model.exits.map(\.name)).sorted()
+        // Still chosen, though it has left or no longer offers it.
+        let missing = model.account?.exit.flatMap { exits.contains($0) ? nil : !$0.isEmpty ? $0 : model.tunnel == .on ? "A removed device" : "Not known yet" }
+        ExitMenu(exits: exits, chosen: model.account?.exit, missing: missing, busy: model.busy)
     }
 }
 
-private struct ExitNote: View {
+/// Apart from the model, which changes with all traffic: a menu that is drawn again while it's open loses the tap.
+private struct ExitMenu: View {
+    @Environment(Model.self) private var model
+    let exits: [String]
+    let chosen, missing: String?
+    let busy: Bool
+
+    var body: some View {
+        Picker("Exit", selection: Binding { chosen } set: { exit in Task { await model.use(exit: exit) } }) {
+            Text("None").tag(String?.none)
+            ForEach(exits, id: \.self) { Text($0).tag(String?.some($0)) }
+            if let missing { Text(missing).tag(chosen) }
+        }
+        .pickerStyle(.menu)
+        .disabled(busy)
+    }
+}
+
+struct ExitNote: View {
     @Environment(Model.self) private var model
 
     var body: some View {
         if let exit = model.account?.exit {
-            if model.vpn.status != .connected {
+            let away = model.account?.status?.exitProblem.isEmpty == false
+            if model.vpn.status != .connected || model.tunnel != .on && !away {
                 Text("While Riftdoor is connected, all your internet traffic goes out through \(exit.isEmpty ? "it" : exit).")
-            } else if model.devices.contains(where: \.usingExit) {
+            } else if model.devices.contains(where: { $0.usingExit && $0.name == exit }) { // not the one before it
                 Text("All your internet traffic goes out through \(exit).")
-            } else if model.account?.status?.exitProblem.isEmpty != false {
+            } else if !away {
                 Text("Switching to the exit…")
             } else {
                 Text("The exit is away. Your internet traffic waits until it's back, or until you choose None.")
@@ -117,18 +145,32 @@ private struct ExitNote: View {
 
 private struct DeviceRow: View {
     @Environment(\.backgroundProminence) private var prominence
+    @Environment(\.colorScheme) private var scheme
     let device: Device
+    let selected: Bool
+
+    /// An iPad fills the selected row with the accent color, but goes on with white and gray text, and ours is light in dark mode.
+    /// So this row fills itself, and has text to go with it.
+    private var onAccent: Color? {
+        #if os(iOS)
+        if selected, UIDevice.current.userInterfaceIdiom == .pad { return scheme == .dark ? .black : .white }
+        #endif
+        return nil
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             Circle().fill(device.online ? .green : .secondary.opacity(0.4)).frame(width: 9, height: 9)
+                .overlay { if let onAccent { Circle().stroke(onAccent, lineWidth: 1.5) } }
             VStack(alignment: .leading) {
                 Text(device.name)
-                Text(device.ip).font(.subheadline).foregroundStyle(prominence == .increased ? .primary : .secondary).monospacedDigit()
+                Text(device.ip).font(.subheadline).foregroundStyle(prominence == .increased || onAccent != nil ? .primary : .secondary).monospacedDigit()
             }
             Spacer()
             if device.exit { Text("Exit").font(.caption).foregroundStyle(.secondary) }
         }
+        .foregroundStyle(onAccent.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.foreground))
+        .listRowBackground(onAccent.map { _ in RoundedRectangle(cornerRadius: 24).fill(Color.accentColor) })
         .accessibilityElement(children: .combine)
         .accessibilityValue(device.online ? "Online" : "Offline")
         .contextMenu { CopyButtons(device: device) }

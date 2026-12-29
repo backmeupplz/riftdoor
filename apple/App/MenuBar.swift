@@ -17,6 +17,7 @@ struct MenuBar: View {
             }
             if let problem = model.problem { Text(problem) }
             ExitPicker()
+            if model.account?.exit != nil { ExitNote() }
             Section("Devices") {
                 ForEach(model.devices) { device in
                     Menu(device.online ? device.name : "\(device.name) (offline)") { CopyButtons(device: device) }
