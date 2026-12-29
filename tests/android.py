@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The real app on an emulator or a phone, driven through its screens: signing up with a mailed code, the system's permission, names, an exit
-without leaks, another window size, logging out, and logging in with a two-factor code.
+without leaks, another window size, logging out, logging in with a two-factor code, and deleting the account.
 
   tests/android.py path/to/linux/riftdoor path/to/riftdoor.apk [folder for screenshots]
 
@@ -85,22 +85,26 @@ def seen(pattern):
     return lambda: find(pattern)
 
 
-def tap(text=None, id=None, last=False, kind="", scroll=8):
-    """Finds it, further down if need be."""
+def reach(text=None, id=None, last=False, kind="", scroll=8):
+    """Where it is on the screen, scrolling down to it if need be."""
     for i in range(scroll):
         n = find(text, id, last, kind)
         if n is not None:
             a, b, c, d = map(int, re.findall(r"\d+", n.get("bounds")))
             if d - b > 20:
-                adb("shell", f"input tap {(a + c) // 2} {(b + d) // 2}")
-                time.sleep(0.5)
-                return
+                return (a + c) // 2, (b + d) // 2
         if i:
             w, h = map(int, re.findall(r"\d+", adb("shell", "wm size").splitlines()[-1]))
             adb("shell", f"input swipe {w * 3 // 4} {h * 2 // 3} {w * 3 // 4} {h // 3} 300")
         time.sleep(1)
     shot("failed")
-    raise SystemExit(f"FAILED: there is no {text or id} to tap, but {texts()}")
+    raise SystemExit(f"FAILED: there is no {text or id}, but {texts()}")
+
+
+def tap(*args, **more):
+    x, y = reach(*args, **more)
+    adb("shell", f"input tap {x} {y}")
+    time.sleep(0.5)
 
 
 def fill(id, text):
@@ -176,6 +180,7 @@ def main():
     fill("server", SERVER)
     tap(id="submit")
     until("two different passwords are refused", seen(".*aren’t the same.*"))
+    reach("Privacy policy")
     fill("again", PASSWORD)
     old = adb("shell", "wm size").split()[2]
     adb("shell", "wm size 2000x1600; wm density 320")
@@ -266,6 +271,23 @@ def main():
     until("logged in with it", seen("Your network is open"))
     tap("Turn off")
     until("turned off", seen("The door is closed"))
+    tap("Turn on")
+
+    # The exit leaves the network with the account, and must not take the server's answer or the phone's internet along.
+    tap("nas", kind="RadioButton")
+    until("internet traffic goes through the exit again", lambda: works(beyond), 60)
+    tap("Delete account")
+    fill("password", PASSWORD)
+    tap("DELETE ACCOUNT|Delete account", last=True, kind="Button")
+    until("deleting the account takes the two-factor code too", lambda: find(id="code") is not None)
+    time.sleep(31 - time.time() % 30)
+    fill("code", totp(key))
+    shot("delete")
+    tap("DELETE ACCOUNT|Delete account", last=True, kind="Button")
+    until("the account is deleted while an exit is in use", seen("Create an account"))
+    until("which no longer holds traffic back", lambda: works(here))
+    assert "Riftdoor stopped" not in adb("shell", "dumpsys notification --noredact"), "it says that it stopped by itself"
+    assert "wrong email or password" in box(f"riftdoor logout; echo {PASSWORD} | riftdoor login {EMAIL} --server {SERVER} --name nas", check=False), "the account is still there"
     print("all passed")
 
 

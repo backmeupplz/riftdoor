@@ -63,7 +63,7 @@ struct Door: View {
 
 enum Links {
     static let site = URL(string: "https://riftdoor.com")!
-    static let privacy = URL(string: "https://riftdoor.com/#privacy")!
+    static let privacy = URL(string: "https://riftdoor.com/privacy")!
     static let source = URL(string: "https://github.com/backmeupplz/riftdoor")!
 }
 

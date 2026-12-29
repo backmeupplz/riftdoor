@@ -353,12 +353,8 @@ class MainActivity : Activity() {
         val out = row(getString(R.string.log_out), "") { logOut() }
         val delete = row(getString(R.string.delete), getString(R.string.delete_about)) { delete() }
         val links = LinearLayout(this)
-        listOf(R.string.source to "https://github.com/backmeupplz/riftdoor", R.string.privacy to "https://riftdoor.com/#privacy").forEach { (what, where) ->
-            val link = text(14, R.color.accent, what = getString(what)).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                pressable(null) { visit(Intent(Intent.ACTION_VIEW, Uri.parse(where))) }
-            }
-            links.addView(link, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(20) })
+        listOf(link(R.string.source, "https://github.com/backmeupplz/riftdoor"), privacy()).forEach {
+            links.addView(it, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(20) })
         }
         updates += { s ->
             val status = s.optJSONObject("status")
@@ -374,6 +370,13 @@ class MainActivity : Activity() {
         }
         return section(R.string.phone, name, always, print, out, delete, text(14, R.color.dim, what = getString(R.string.version, BuildConfig.VERSION_NAME)), links)
     }
+
+    private fun link(what: Int, where: String) = text(14, R.color.accent, what = getString(what)).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        pressable(null) { visit(Intent(Intent.ACTION_VIEW, Uri.parse(where))) }
+    }
+
+    private fun privacy() = link(R.string.privacy, "https://riftdoor.com/privacy")
 
     private fun rename() {
         val name = field(R.id.name, R.string.name, WORD, null).apply { setText(Rift.status?.text("name")) }
@@ -468,7 +471,7 @@ class MainActivity : Activity() {
         }
         val both = LinearLayout(this).apply { tabs.forEach { (_, b) -> addView(b, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }) } }
         val called = stack(text(14, R.color.dim, what = getString(R.string.name)), name, gap = 4)
-        return stack(both, email, password, again, code, called, own, server, error, submit, about, gap = 12)
+        return stack(both, email, password, again, code, called, own, server, error, submit, about, privacy(), gap = 12)
     }
 
     private fun signIn(email: EditText, password: EditText, again: EditText, code: EditText, name: EditText, server: EditText) {

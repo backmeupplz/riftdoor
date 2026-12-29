@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Delete your Riftdoor account</title>
+<meta name="description" content="How to delete your Riftdoor account in the app, on a computer or by email, and what is erased when you do.">
+<link rel="canonical" href="https://riftdoor.com/delete-account">
+<meta name="theme-color" content="#b3c3b8">
+<meta name="color-scheme" content="light">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="preload" href="/fonts/anybody.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/style.css">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Riftdoor">
+<meta property="og:url" content="https://riftdoor.com/delete-account">
+<meta property="og:title" content="Delete your Riftdoor account">
+<meta property="og:description" content="How to delete your Riftdoor account in the app, on a computer or by email, and what is erased when you do.">
+<meta property="og:image" content="https://riftdoor.com/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="“A door that opens into your own network”, next to a door standing open among pale dunes at dusk. Behind it is a warm room with a lamp, a small home server and a black cat.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Delete your Riftdoor account">
+<meta name="twitter:description" content="How to delete your Riftdoor account in the app, on a computer or by email, and what is erased when you do.">
+<meta name="twitter:image" content="https://riftdoor.com/og.jpg">
+<meta name="twitter:image:alt" content="“A door that opens into your own network”, next to a door standing open among pale dunes at dusk. Behind it is a warm room with a lamp, a small home server and a black cat.">
+</head>
+<body>
+<header>
+  <a href="/">Riftdoor</a>
+  <nav>
+    <a href="/#install">Install</a>
+    <a href="/#server">Your own server</a>
+    <a href="https://github.com/backmeupplz/riftdoor">Source</a>
+  </nav>
+  <a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">Send feedback…</a>
+</header>
+<main>
+<section id="delete">
+  <div>
+    <h1>How to delete your Riftdoor account</h1>
+    <p>Any of these deletes the account and everything in it for all your devices, and nobody can undo it. If you use your own server, the first two delete the account there.</p>
+  </div>
+  <dl>
+    <div>
+      <dt>In the app</dt>
+      <dd>On Android, scroll down to “This device” and choose “Delete account”. On an iPhone, iPad or Mac, open “Account” and choose “Delete Account…”. It asks for your password, and for a two-factor code if you use one.</dd>
+    </div>
+    <div>
+      <dt>On a computer</dt>
+      <dd>Run <code>sudo riftdoor delete-account</code> on a computer that is signed in, or without <code>sudo</code> as an administrator on Windows.</dd>
+    </div>
+    <div>
+      <dt>Without the app or the password</dt>
+      <dd>Write to <a href="mailto:support@borodutch.com?subject=Delete%20my%20Riftdoor%20account">support@borodutch.com</a> from the email address of your Riftdoor Cloud account. We'll write back to make sure that it was you, and delete the account within 30 days.</dd>
+    </div>
+    <div>
+      <dt>What is deleted</dt>
+      <dd>Everything our server has about you is deleted at once: your email address, what checks your password, your two-factor key and passkeys, your network's sealed key, and the list of your devices. Your devices drop out of the network. How often someone tried to log in or sign up from your IP address, or had a code mailed to your email address, is forgotten a little more than an hour later.</dd>
+    </div>
+    <div>
+      <dt>What stays, and for how long</dt>
+      <dd>The encrypted backups from the last nights still have it, and the last of those is deleted after 14 days. Mailgun, which delivered the code when you signed up, keeps a record of that mail for a few days after sending it. Your other devices keep their own keys, which open nothing any more, until you log out there. On a phone or tablet, removing the app does that too. The <a href="/privacy">privacy policy</a> says what we store and why.</dd>
+    </div>
+  </dl>
+</section>
+</main>
+<footer>
+  <img src="/scene/night.webp" width="2400" height="960" alt="The same door at night, shut, with light around its edges and the cat waiting on the doormat" loading="lazy">
+  <div>
+    <p>Riftdoor is open source under the MIT license.</p>
+    <p><a href="https://github.com/backmeupplz/riftdoor">Source</a> <a href="https://github.com/backmeupplz/riftdoor#readme">README</a> <a href="https://github.com/backmeupplz/riftdoor/blob/main/DESIGN.md">Design notes</a> <a href="/privacy">Privacy</a> <a href="/delete-account">Delete your account</a></p>
+    <p><a href="mailto:support@borodutch.com?subject=Riftdoor%20feedback%20(website)">support@borodutch.com</a></p>
+  </div>
+</footer>
+</body>
+</html>

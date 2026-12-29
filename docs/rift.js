@@ -11,7 +11,7 @@ for (const b of $$(".command button, #install button")) {
 }
 const os = /android/i.test(navigator.userAgent) ? "android" : /windows/i.test(navigator.userAgent) ? "windows" : "unix";
 $("#" + os).checked = true;
-// Safari loses its place when the font comes and lines break elsewhere. The program and the apps link to #server and #privacy.
+// Safari loses its place when the font comes and lines break elsewhere. The program links to #server, and apps before 0.3.2 to #privacy.
 document.fonts.ready.then(() => $(":target")?.scrollIntoView({ behavior: "instant" }));
 
 /** As you scroll you walk through the door. What `scene` draws takes the place of the pictures once it's there; where it

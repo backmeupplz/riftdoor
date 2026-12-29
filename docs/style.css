@@ -87,7 +87,7 @@ fieldset > p { padding: 4px 12px 8px; font-size: 16px }
 .try button:hover { background: var(--lamp) }
 
 main > section { padding: 128px var(--page) 112px; display: grid; grid-template-columns: 5fr 7fr; gap: 40px 72px; align-items: start }
-main > section h2 + p { margin-top: 22px }
+main > section :is(h1, h2) ~ p { margin-top: 22px }
 
 #install { color: var(--paper); background: var(--teal) }
 #install ul { padding: 0; list-style: none; display: grid; gap: 8px }
@@ -108,9 +108,10 @@ main > section h2 + p { margin-top: 22px }
 #not-yet li::before { content: ""; height: 40px; border-radius: 3px; background: radial-gradient(circle at 80% 54%, var(--lamp) 2.2px, #0000 2.8px) #2b7580 } /* a door that's still shut */
 
 #privacy { background: #cfe2da }
-#privacy dl { display: grid; gap: 26px }
-#privacy dt { font-size: 20px; font-weight: 700 }
-#privacy dd { margin: 4px 0 0 }
+#delete { background: #fbe3c0 }
+main > section dl { display: grid; gap: 26px }
+main > section dt { font-size: 20px; font-weight: 700 }
+main > section dd { margin: 4px 0 0 }
 
 footer { position: relative; color: var(--paper); background: #42525c } /* as the sand is at the picture's lower edge */
 footer img { display: block; width: 100%; height: max(460px, 40vw); object-fit: cover; object-position: 70% 100% }

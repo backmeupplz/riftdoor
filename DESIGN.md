@@ -65,7 +65,7 @@ Wrong passwords are counted by the network they come from, not by account, so no
 
 Everything has a limit: 1,000 devices in an account, 10,000 connections and 500 from one network, 32 MB waiting for an account's slow devices and 1 GB for everyone's, 20 seconds to take a frame, 2 minutes to sign in. A request may have 8 KB before signing in and 64 KB after. Only a new network key, which takes the password, may have up to 4 MB, and that counts as waiting. A device that signs in and never comes up is forgotten after an hour, or when the network key changes, and one that comes up without the network key shows as a warning in `riftdoor status`.
 
-A copy of the database has email addresses, sealed records and network keys, and hashes of tokens, passwords and what passkeys log in with. Two-factor keys are in it sealed with the password's `auth`.
+A copy of the database has email addresses, sealed records and network keys, and hashes of tokens, passwords and what passkeys log in with. Two-factor keys are in it sealed with the password's `auth`. A deleted account is gone from its files at once, SQLite's log included, and backups made before that are the operator's: Riftdoor Cloud keeps the last 14 nights. Who tried to log in, sign up or get a code is only in memory, for little more than an hour.
 
 ## Releases
 

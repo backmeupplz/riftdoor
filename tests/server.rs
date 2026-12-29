@@ -50,6 +50,11 @@ fn login(email: &str, auth: u8) -> Msg {
 }
 
 impl Srv {
+    /// All that's in the database's files.
+    fn stored(&self) -> Vec<u8> {
+        ["server.db", "server.db-wal"].iter().flat_map(|f| std::fs::read(self.dir.join(f)).unwrap_or_default()).collect()
+    }
+
     async fn say(&self, m: Msg) -> Msg {
         let mut link = connect(&self.url, &mut Vec::new()).await.unwrap();
         link.send(m).await.unwrap();
@@ -133,7 +138,9 @@ async fn a_deleted_accounts_connection_reaches_nobody_else() {
     let s = start().await;
     let (token, _) = s.session(signup("one@example.com", 2)).await;
     let (mut stale, _) = s.hello(&token, true).await;
+    assert!(s.stored().windows(15).any(|w| w == b"one@example.com"));
     assert_eq!(ask(&mut stale, Msg::DeleteAccount { auth: vec![2; 32], code: None }).await, Msg::Ok);
+    assert!(!s.stored().windows(15).any(|w| w == b"one@example.com"), "a deleted account's address is still in the files");
     let (token, _) = s.session(signup("two@example.com", 3)).await;
     let (mut other, _) = s.hello(&token, false).await;
     assert_eq!(code(ask(&mut stale, Msg::Put { slot: 7, record: vec![0; 40] }).await), Code::SignedOut);
@@ -165,8 +172,7 @@ async fn wrong_codes_are_counted_and_the_database_doesnt_have_their_key() {
     let (mut cmd, _) = s.hello(&token, true).await;
     let on = Msg::TwoFactor { auth: vec![1; 32], secret: secret.clone(), code: crypto::totp(&secret, step - 1) };
     assert_eq!(ask(&mut cmd, on).await, Msg::Ok);
-    let stored: Vec<u8> = ["server.db", "server.db-wal"].iter().flat_map(|f| std::fs::read(s.dir.join(f)).unwrap_or_default()).collect();
-    assert!(!stored.windows(20).any(|w| w == secret), "the two-factor key is in the database as it is");
+    assert!(!s.stored().windows(20).any(|w| w == secret), "the two-factor key is in the database as it is");
     // It outlives a change of the password that seals it.
     assert_eq!(rekey(&mut cmd, 1, Some(crypto::totp(&secret, step)), Some(4), &[me]).await, Msg::Ok);
 
@@ -260,12 +266,16 @@ async fn a_connection_that_doesnt_read_is_ended() {
 #[tokio::test]
 async fn a_database_of_the_first_version_still_works() {
     let dir = folder();
-    let old = "CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, salt BLOB NOT NULL, auth BLOB NOT NULL,
+    let old = "PRAGMA journal_mode = WAL;
+        CREATE TABLE accounts (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, salt BLOB NOT NULL, auth BLOB NOT NULL,
           sealed BLOB NOT NULL, totp BLOB, totp_step INTEGER NOT NULL DEFAULT 0) STRICT;
         CREATE TABLE devices (id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES accounts ON DELETE CASCADE,
           token BLOB NOT NULL UNIQUE, slot INTEGER, record BLOB, UNIQUE (account, slot)) STRICT;";
-    rusqlite::Connection::open(dir.join("server.db")).unwrap().execute_batch(old).unwrap();
+    let crashed = rusqlite::Connection::open(dir.join("server.db")).unwrap(); // still open, so its log stays, as after a crash
+    crashed.execute_batch(old).unwrap();
     let srv = start_in(dir, true).await;
+    assert_eq!(std::fs::metadata(srv.dir.join("server.db-wal")).unwrap().len(), 0, "what was deleted before a crash is still in the log");
+    drop(crashed);
     let (token, _) = srv.session(signup("a@example.com", 1)).await;
     srv.hello(&token, false).await;
 }

@@ -77,7 +77,7 @@
     <string name="delete_warning">This deletes your account from the server and disconnects all your devices. It can’t be undone.</string>
     <string name="version">Riftdoor %s, open source under the MIT license</string>
     <string name="source">Source code</string>
-    <string name="privacy">Privacy</string>
+    <string name="privacy">Privacy policy</string>
 
     <string name="ok">OK</string>
     <string name="cancel">Cancel</string>

@@ -157,6 +157,7 @@ pub async fn start(config: Config) -> Result<Running> {
             db.execute(&format!("ALTER TABLE devices ADD COLUMN {column}"), [])?;
         }
     }
+    empty_log(&db); // of what was deleted just before a crash
     let (http, udp) = (TcpListener::bind(config.http).await?, UdpSocket::bind(config.udp).await?);
     let (http_addr, udp_addr) = (http.local_addr()?, udp.local_addr()?);
     let server = Arc::new(Server {
@@ -171,6 +172,15 @@ pub async fn start(config: Config) -> Result<Running> {
         config,
     });
     tokio::spawn(whoami(udp));
+    // Who tried what has addresses in it, so it goes once it no longer counts.
+    let counted = Arc::downgrade(&server);
+    tokio::spawn(async move {
+        while let Some(s) = counted.upgrade() {
+            lock(&s.limits).retain(|_, (_, since)| since.elapsed() < HOUR);
+            drop(s);
+            tokio::time::sleep(HOUR / 12).await;
+        }
+    });
     let connections = Arc::new(Semaphore::new(CONNECTIONS));
     let task = tokio::spawn(async move {
         loop {
@@ -208,6 +218,14 @@ async fn whoami(udp: UdpSocket) {
 /// A poisoned lock only means another request panicked: the maps and SQLite's transactions are still sound.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What was deleted would stay readable in SQLite's files, and in new backups of them, until its log is full.
+fn empty_log(db: &Connection) {
+    let emptied = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0));
+    if emptied != Ok(0) {
+        eprintln!("what was deleted may still be in SQLite's log: {emptied:?}");
+    }
 }
 
 fn now() -> u64 {
@@ -483,6 +501,7 @@ impl Server {
                 self.check_again(&lock(&self.db), account, id, &auth, code.as_deref())?;
                 lock(&self.db).execute("DELETE FROM accounts WHERE id = ?", [account])?;
                 lock(&self.online).remove(&account);
+                empty_log(&lock(&self.db));
             }
             _ => return Err(Refused(Code::Other, "unknown request")),
         }

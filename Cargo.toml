@@ -1,6 +1,6 @@
 [package]
 name = "riftdoor"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 description = "Self-hosted, post-quantum private network for all your devices, in one tiny binary"

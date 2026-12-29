@@ -11,7 +11,7 @@ android {
         applicationId = "com.riftdoor"
         minSdk = 26 // as in packaging/phone.sh
         targetSdk = 36
-        versionCode = 301 // 0.3.1, spelled out because F-Droid looks for it here
+        versionCode = 302 // 0.3.2, spelled out because F-Droid looks for it here
         versionName = Regex("""^version = "(.+)"$""", RegexOption.MULTILINE).find(file("../Cargo.toml").readText())!!.groupValues[1]
         val expected = versionName!!.split(".").fold(0) { code, part -> code * 100 + part.toInt() }
         check(versionCode == expected) { "Riftdoor $versionName needs versionCode = $expected in android/build.gradle.kts" }
