@@ -37,12 +37,12 @@ sign() { # bundle, its id, entitlements, key of the id in them, options
 for os in ios mac; do
   archive=$out/$os.xcarchive app=$out/$os.xcarchive/Products/Applications/Riftdoor.app
   case $os in
-  ios) platform=iOS entitled=iOS.entitlements name=application-identifier options= plugins=$app/PlugIns ;;
-  mac) platform=macOS entitled=Mac.entitlements name=com.apple.application-identifier options="-o runtime" plugins=$app/Contents/PlugIns ;;
+  ios) platform=iOS entitled=iOS.entitlements tunnel=iOS.entitlements name=application-identifier options= plugins=$app/PlugIns ;;
+  mac) platform=macOS entitled=Mac.entitlements tunnel=MacTunnel.entitlements name=com.apple.application-identifier options="-o runtime" plugins=$app/Contents/PlugIns ;;
   esac
   x archive -project apple/Riftdoor.xcodeproj -scheme Riftdoor -destination "generic/platform=$platform" -archivePath "$archive" \
     -derivedDataPath "$out/dd" CODE_SIGNING_ALLOWED=NO MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$build"
-  sign "$plugins/Tunnel.appex" $id.tunnel $entitled $name "$options"
+  sign "$plugins/Tunnel.appex" $id.tunnel $tunnel $name "$options"
   sign "$app" $id $entitled $name "$options"
   plutil -create xml1 "$out/export.plist"
   for kv in "method $method" "destination $destination" "teamID $team" "signingStyle automatic"; do

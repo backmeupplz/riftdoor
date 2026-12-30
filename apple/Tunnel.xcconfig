@@ -4,4 +4,5 @@ INFOPLIST_FILE = Tunnel/Info.plist
 SKIP_INSTALL = YES
 APPLICATION_EXTENSION_API_ONLY = YES
 CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*] = iOS.entitlements
-CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = Mac.entitlements
+// With network.server, for the UDP socket the other devices' packets come in on. App Review rejects the app for having it too.
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = MacTunnel.entitlements
